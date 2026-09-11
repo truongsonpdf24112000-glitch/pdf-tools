@@ -1,5 +1,19 @@
 # Changelog — pdf-tools nâng cấp
 
+## 2026-09-11 — v6.0.8: Nút "✕ Xóa file / bắt đầu lại" (desktop + web)
+
+- **Cả 4 nhóm tool** (Chỉnh sửa / Chuyển đổi / Nâng cao / Chuyên dụng) đều có nút **✕ Xóa file**
+  cạnh "Đổi file" sau khi đã load file — xóa sạch file khỏi bộ nhớ, về đúng trạng thái kéo thả ban đầu
+- **Merge mode**: nút "✕ Xóa hết" gỡ toàn bộ N file đang chờ trộn
+- **So sánh PDF**: xóa riêng từng file A/B
+- **Scan**: "🗑 Xóa hết ảnh" + tự tắt camera
+- **Phím Esc**: về home ĐỒNG THỜI dọn file đang load trong mọi tool (im lặng)
+- Reset giải phóng đủ: blob thumbnails (revokeObjectURL), `pdfjsDoc.destroy()`,
+  SortableJS instances, camera stream; đang render dở giữa chừng cũng abort được (`isCancelled`)
+- Fix lỗi tiềm ẩn: `convert.js` gọi `setupEvents()` chưa từng tồn tại (từ v5.0.0);
+  listener `#tool-container` bị bind trùng mỗi lần render (edit/advanced)
+- **Desktop**: `PDF-Tools-Portable.exe` v6.0.8 đã upload Drive (giữ nguyên link cũ)
+
 ## 2026-07-12 — UX Upgrade: Delete & Merge
 
 ### 🟢 DELETE MODE — Xóa trang mượt mà

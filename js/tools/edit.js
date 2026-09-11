@@ -113,6 +113,7 @@ class PDFEditTool {
           <span class="sub">${formatFileSize(this.fileSize)} · ${this.pages.length} trang</span>
         </div>
         <button class="change-btn" id="change-file-btn">Đổi file</button>
+        <button class="change-btn danger" id="reset-file-btn" title="Xóa file khỏi bộ nhớ, bắt đầu lại từ đầu">✕ Xóa file</button>
       `;
     }
     return `
@@ -189,10 +190,18 @@ class PDFEditTool {
     const container = document.getElementById('tool-container');
     let insertIndicator = null;
 
+    // v6.0.8: #tool-container không bị tạo lại bởi render() — chỉ bind 1 lần.
+    // Không capture biến zone (stale sau render) — tra động trong handler.
+    if (this._containerDropBound) return;
+    this._containerDropBound = true;
+
+    const getZone = () => document.getElementById('upload-zone');
+
     container.addEventListener('dragover', (e) => {
       e.preventDefault();
+      const z = getZone();
       if (this.mode === 'merge' || !this.pdfDoc) {
-        zone.classList.add('drag-over');
+        if (z) z.classList.add('drag-over');
       } else {
         // Show insert indicator between thumbnails
         this.showInsertIndicator(e.clientX, e.clientY, insertIndicator, container);
@@ -203,7 +212,8 @@ class PDFEditTool {
     });
     container.addEventListener('drop', async (e) => {
       e.preventDefault();
-      zone.classList.remove('drag-over');
+      const z = getZone();
+      if (z) z.classList.remove('drag-over');
       if (insertIndicator) { insertIndicator.remove(); insertIndicator = null; }
 
       if (e.dataTransfer.files.length > 0) {
@@ -235,6 +245,8 @@ class PDFEditTool {
     }
 
     const container = document.getElementById('tool-container');
+    const myToken = (this._resetToken || 0) + 1;
+    this._resetToken = myToken;
 
     try {
       // Show progress bar
@@ -242,6 +254,7 @@ class PDFEditTool {
       progress.setProgress(10, 'Đang tải PDF...');
 
       const buffer = await file.arrayBuffer();
+      PDFEngine.releaseThumbnails(this.pages); // v6.0.7: nhả blob file cũ
       progress.setProgress(30, 'Đang phân tích...');
 
       const { pdfDoc, pdfjsDoc, pageCount } = await PDFEngine.load(buffer);
@@ -249,7 +262,15 @@ class PDFEditTool {
 
       // Render thumbnails with progress (chunked, non-blocking)
       const scale = pageCount > 50 ? 0.2 : 0.35;
-      const pages = await PDFEngine.renderThumbnailsWithProgress(pdfjsDoc, scale, container);
+      const pages = await PDFEngine.renderThumbnailsWithProgress(
+        pdfjsDoc, scale, container, null,
+        () => this._resetToken !== myToken // hủy nếu sếp bấm "Xóa file" giữa chừng
+      );
+      if (this._resetToken !== myToken) {
+        // Đã bị reset trong lúc render → bỏ kết quả, không ghi state
+        try { pdfjsDoc.destroy(); } catch { /* noop */ }
+        return;
+      }
 
       this.pdfDoc = pdfDoc;
       this.pdfjsDoc = pdfjsDoc;
@@ -286,6 +307,7 @@ class PDFEditTool {
         document.getElementById('file-input').click();
       });
     }
+    this.bindResetButton();
 
     // Render mode-specific content
     switch (this.mode) {
@@ -295,6 +317,68 @@ class PDFEditTool {
       case 'rotate':  this.renderRotateResults(results);  break;
       case 'delete':  this.renderDeleteResults(results);  break;
     }
+  }
+
+  // ─── RESET FILE (Xóa file, bắt đầu lại) ────────────────────
+
+  /**
+   * Gánh sự kiện cho nút "✕ Xóa file" trong zone compact (nếu tồn tại).
+   */
+  bindResetButton() {
+    const btn = document.getElementById('reset-file-btn');
+    if (btn) {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.resetFile();
+      });
+    }
+  }
+
+  /**
+   * Xóa HOÀN TOÀN file đang load khỏi bộ nhớ: nhả blob thumbnails,
+   * destroy pdfjsDoc, reset mọi state, quay về zone kéo thả ban đầu.
+   * (pdf-lib PDFDocument là object thuần → GC tự thu khi bỏ reference.)
+   */
+  async resetFile(opts) {
+    // Không mất công xóa nếu chưa có gì
+    if (!this.pdfDoc && this.mergeFiles.length === 0) return;
+
+    // 1. Hủy render thumbnail đang chạy dở (progress loop)
+    this._resetToken = (this._resetToken || 0) + 1;
+
+    // 2. Dọn resource theo mode
+    PDFEngine.releaseThumbnails(this.pages); // pages của file đơn trước đó (merge có canvas riêng)
+    if (this.mode === 'merge') {
+      if (this.mergeSortableInstance) { this.mergeSortableInstance.destroy(); this.mergeSortableInstance = null; }
+      for (const f of this.mergeFiles) {
+        try { f.pdfjsDoc?.destroy(); } catch { /* noop */ }
+      }
+      this.mergeFiles = [];
+      this._mergePageSelection = new Map();
+      this._mergeExpandedFiles = new Set();
+    } else {
+      try { this.pdfjsDoc?.destroy(); } catch { /* noop */ }
+    }
+
+    // 3. Reset toàn bộ shared state về như constructor
+    this.pdfDoc = null;
+    this.pdfjsDoc = null;
+    this.pages = [];
+    this.fileName = '';
+    this.fileSize = 0;
+    this.order = [];
+    this.selectedPages = new Set();
+    this.rotations = new Map();
+    this.deletedPages = new Set();
+    if (this.sortableInstance) { this.sortableInstance.destroy(); this.sortableInstance = null; }
+
+    // 4. Vẽ lại UI sạch (zone kéo thả trống)
+    const pb = document.getElementById('progress-bar');
+    if (pb) pb.remove();
+    hideLoading();
+    this.render();
+    this.setupEvents();
+    if (!opts?.silent) showToast('🧹 Đã xóa file — sẵn sàng cho file tiếp theo', 'success');
   }
 
   // ─── UNIFIED MODE (ALL-IN-ONE) ─────────────────────────────
@@ -347,7 +431,7 @@ class PDFEditTool {
                 <button class="chk chk-split ${isSelected ? 'active' : ''}" data-action="split" data-page="${idx}" title="Chọn để tách">✂️</button>
               </div>
               <div class="thumbnail-wrapper" id="tw-${idx}" style="transition: transform 0.3s ease;${angle ? `transform: rotate(${angle}deg);` : ''}">
-                <img src="${p.thumbnail}" alt="Trang ${idx + 1}" width="${p.width}" height="${p.height}">
+                <img src="${p.thumbnail}" alt="Trang ${idx + 1}" width="${p.width}" height="${p.height}" loading="lazy" decoding="async">
               </div>
               <div class="unified-card-bottom">
                 <button class="btn-rotate" data-action="ccw" data-page="${idx}" title="Xoay trái">↺</button>
@@ -451,9 +535,8 @@ class PDFEditTool {
         angle = ((angle - 90) % 360 + 360) % 360;
         if (angle === 0 || angle === 360) this.rotations.delete(i);
         else this.rotations.set(i, angle);
-        this._unifiedUpdateCardUI(i);
       }
-      this._unifiedUpdateToolbar();
+      this._unifiedUpdateAllRotations();
     });
     document.getElementById('btn-rot-right-all')?.addEventListener('click', () => {
       for (let i = 0; i < this.pages.length; i++) {
@@ -461,16 +544,12 @@ class PDFEditTool {
         angle = ((angle + 90) % 360 + 360) % 360;
         if (angle === 0 || angle === 360) this.rotations.delete(i);
         else this.rotations.set(i, angle);
-        this._unifiedUpdateCardUI(i);
       }
-      this._unifiedUpdateToolbar();
+      this._unifiedUpdateAllRotations();
     });
     document.getElementById('btn-rot-reset-all')?.addEventListener('click', () => {
-      for (let i = 0; i < this.pages.length; i++) {
-        this.rotations.delete(i);
-        this._unifiedUpdateCardUI(i);
-      }
-      this._unifiedUpdateToolbar();
+      this.rotations.clear();
+      this._unifiedUpdateAllRotations();
     });
 
     // --- Toolbar: Delete All / Deselect All ---
@@ -485,6 +564,15 @@ class PDFEditTool {
     document.getElementById('btn-desel-all-del')?.addEventListener('click', () => {
       this.deletedPages = new Set();
       this._unifiedRefreshAllCards();
+      this._unifiedUpdateToolbar();
+    });
+  }
+
+  // v6.0.7: cập nhật xoay MỌI card trong 1 lượt DOM write (batch, tránh
+  // forced reflow N lần khi xoay-all trên file lớn)
+  _unifiedUpdateAllRotations() {
+    requestAnimationFrame(() => {
+      for (let i = 0; i < this.pages.length; i++) this._unifiedUpdateCardUI(i);
       this._unifiedUpdateToolbar();
     });
   }
@@ -563,11 +651,8 @@ class PDFEditTool {
         b.id = 'btn-rot-reset-all';
         b.textContent = '↩ Reset';
         b.addEventListener('click', () => {
-          for (let i = 0; i < this.pages.length; i++) {
-            this.rotations.delete(i);
-            this._unifiedUpdateCardUI(i);
-          }
-          this._unifiedUpdateToolbar();
+          this.rotations.clear();
+          this._unifiedUpdateAllRotations();
         });
         rightAll.insertAdjacentElement('afterend', b);
       }
@@ -607,19 +692,19 @@ class PDFEditTool {
 
     // Build new PDF applying reorder, rotations, and skipping deleted pages
     const newDoc = await PDFLib.PDFDocument.create();
-    const srcPages = pdfDoc.getPages();
+    const keep = displayOrder.filter((s) => !deletedPages.has(s));
 
-    for (const srcIdx of displayOrder) {
-      if (deletedPages.has(srcIdx)) continue;
-
-      const [copiedPage] = await newDoc.copyPages(pdfDoc, [srcIdx]);
-      const angle = rotations.get(srcIdx);
-      if (angle) {
-        copiedPage.setRotation(PDFLib.degrees(angle));
-      }
+    // v6.0.7: copyPages 1 lần cho cả danh sách (nhanh hơn hẳn loop mỗi trang
+    // một lệnh copy — tránh O(N) round-trip parse/xếp hạng object)
+    const copied = await newDoc.copyPages(pdfDoc, keep);
+    copied.forEach((copiedPage, k) => {
+      const angle = rotations.get(keep[k]);
+      if (angle) copiedPage.setRotation(PDFLib.degrees(angle));
       newDoc.addPage(copiedPage);
-    }
+    });
 
+    // Cho UI thở trước khi save (save là bước nặng nhất)
+    await new Promise((r) => setTimeout(r, 0));
     return await newDoc.save();
   }
 
@@ -674,7 +759,7 @@ class PDFEditTool {
            style="grid-template-columns: repeat(${cols}, 180px);">
         ${order.map(idx => `
           <div class="thumbnail-card" data-page-index="${idx}">
-            <img src="${pages[idx].thumbnail}" alt="Trang ${idx + 1}"
+            <img src="${pages[idx].thumbnail}" alt="Trang ${idx + 1}" loading="lazy" decoding="async"
                  width="${pages[idx].width}" height="${pages[idx].height}">
             <span class="page-number">${idx + 1}</span>
           </div>
@@ -751,7 +836,7 @@ class PDFEditTool {
         ${pages.map((p, idx) => `
           <div class="thumbnail-card selectable ${selectedPages.has(idx) ? 'selected' : ''}"
                data-page-index="${idx}">
-            <img src="${p.thumbnail}" alt="Trang ${idx + 1}" width="${p.width}" height="${p.height}">
+            <img src="${p.thumbnail}" alt="Trang ${idx + 1}" loading="lazy" decoding="async" width="${p.width}" height="${p.height}">
             <span class="page-number">${idx + 1}</span>
             <div class="select-overlay"><span class="select-check">✓</span></div>
           </div>
@@ -848,7 +933,7 @@ class PDFEditTool {
           return `
             <div class="thumbnail-card rotate-card" data-page-index="${idx}">
               <div class="thumbnail-wrapper" id="tw-${idx}" style="transition: transform 0.3s ease;${angle ? `transform: rotate(${angle}deg);` : ''}">
-                <img src="${p.thumbnail}" alt="Trang ${idx + 1}" width="${p.width}" height="${p.height}">
+                <img src="${p.thumbnail}" alt="Trang ${idx + 1}" loading="lazy" decoding="async" width="${p.width}" height="${p.height}">
               </div>
               <span class="page-number" id="pn-${idx}">${idx + 1}</span>
               ${angle ? `<span class="rotate-badge" id="rb-${idx}">${angle}°</span>` : ''}
@@ -1160,9 +1245,11 @@ class PDFEditTool {
    */
   async _reloadPdfFromBytes(pdfBytes) {
     const { pdfDoc, pdfjsDoc } = await PDFEngine.load(pdfBytes.buffer);
+    PDFEngine.releaseThumbnails(this.pages); // v6.0.7: nhả blob ảnh cũ
     this.pdfDoc = pdfDoc;
     this.pdfjsDoc = pdfjsDoc;
-    this.pages = await PDFEngine.renderThumbnailsWithProgress(pdfjsDoc, 0.35);
+    const n = pdfjsDoc.numPages;
+    this.pages = await PDFEngine.renderThumbnailsWithProgress(pdfjsDoc, n > 200 ? 0.15 : n > 50 ? 0.2 : 0.35);
 
     // Reset all pending state
     this.order = this.pages.map((_, i) => i);
@@ -1253,7 +1340,7 @@ class PDFEditTool {
         ${pages.map((p, idx) => `
           <div class="thumbnail-card selectable ${deletedPages.has(idx) ? 'marked-delete' : ''}"
                data-page-index="${idx}">
-            <img src="${p.thumbnail}" alt="Trang ${idx + 1}" width="${p.width}" height="${p.height}">
+            <img src="${p.thumbnail}" alt="Trang ${idx + 1}" loading="lazy" decoding="async" width="${p.width}" height="${p.height}">
             <span class="page-number">${idx + 1}</span>
             <div class="delete-overlay">
               <span>🗑️</span>
@@ -1486,7 +1573,9 @@ class PDFEditTool {
         <h3>${this.mergeFiles.length} file đã chọn</h3>
         <span class="sub">Kéo thêm file hoặc click để thêm</span>
       </div>
+      <button class="change-btn danger" id="reset-file-btn" title="Xóa tất cả file khỏi bộ nhớ, bắt đầu lại">✕ Xóa hết</button>
     `;
+    this.bindResetButton();
 
     const results = document.getElementById('results-area');
     results.style.display = 'block';

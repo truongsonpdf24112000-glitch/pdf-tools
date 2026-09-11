@@ -138,13 +138,14 @@ class PDFAdvancedTool {
   }
 
   getUploadZoneHTML() {
-    if (this.pdfDoc && this.mode !== "compress") {
+    if (this.pdfDoc) {
       return "<span class=\"upload-icon\">📄</span>" +
         "<div class=\"upload-text\">" +
           "<h3>" + this.esc(this.fileName) + "</h3>" +
           "<span class=\"sub\">" + formatFileSize(this.fileSize) + " · " + this.pageCount + " trang</span>" +
         "</div>" +
-        "<button class=\"change-btn\" id=\"change-file-btn\">Đổi file</button>";
+        "<button class=\"change-btn\" id=\"change-file-btn\">Đổi file</button>" +
+        "<button class=\"change-btn danger\" id=\"reset-file-btn\" title=\"Xóa file khỏi bộ nhớ, bắt đầu lại từ đầu\">✕ Xóa file</button>";
     }
     const mode = MODES.find(m => m.id === this.mode);
     return "<div class=\"upload-icon\">" + (mode ? mode.icon : "📄") + "</div>" +
@@ -189,17 +190,24 @@ class PDFAdvancedTool {
     });
 
     const container = document.getElementById("tool-container");
-    container.addEventListener("dragover", (e) => {
-      e.preventDefault();
-      if (!this.pdfDoc) zone.classList.add("drag-over");
-    });
-    container.addEventListener("drop", (e) => {
-      e.preventDefault();
-      zone.classList.remove("drag-over");
-      if (e.dataTransfer.files.length > 0 && !this.pdfDoc) {
-        this.handleFile(e.dataTransfer.files[0]);
-      }
-    });
+    // v6.0.8: #tool-container không bị render() tạo lại — bind 1 lần duy nhất.
+    // Lưu ý: không capture biến zone (sẽ stale sau render) — tra động trong handler.
+    if (!this._containerDropBound) {
+      this._containerDropBound = true;
+      container.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        const z = document.getElementById("upload-zone");
+        if (z && !this.pdfDoc) z.classList.add("drag-over");
+      });
+      container.addEventListener("drop", (e) => {
+        e.preventDefault();
+        const z = document.getElementById("upload-zone");
+        if (z) z.classList.remove("drag-over");
+        if (e.dataTransfer.files.length > 0 && !this.pdfDoc) {
+          this.handleFile(e.dataTransfer.files[0]);
+        }
+      });
+    }
   }
 
   // ═══════════════════════════════════════════════════════════════
@@ -280,6 +288,13 @@ class PDFAdvancedTool {
         document.getElementById("file-input").click();
       });
     }
+    const resetBtn = document.getElementById("reset-file-btn");
+    if (resetBtn) {
+      resetBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.resetFile();
+      });
+    }
 
     results.innerHTML = "";
 
@@ -296,6 +311,45 @@ class PDFAdvancedTool {
       case "extract-img":   this.renderExtractImgMode(results);    break;
       case "sign":          this.renderSignMode(results);          break;
     }
+  }
+
+  // ═══════════════════════════════════════════════════════════════
+  // RESET FILE — Xóa file, bắt đầu lại từ đầu (v6.0.8)
+  // ═══════════════════════════════════════════════════════════════
+
+  resetFile(opts) {
+    if (!this.pdfDoc) return;
+
+    PDFEngine.releaseThumbnails(this.pages);
+    try { this.pdfjsDoc?.destroy(); } catch { /* noop */ }
+
+    this.pdfDoc = null;
+    this.pdfjsDoc = null;
+    this.bytes = null;
+    this.pages = [];
+    this.pageCount = 0;
+    this.fileName = "";
+    this.fileSize = 0;
+
+    // Reset state phụ trợ giống hệt lúc load file mới
+    this.cropValues = { top: 0, right: 0, bottom: 0, left: 0 };
+    this.wmImageFile = null;
+    this.wmType = "text";
+    this.redactions = {};
+    this.activePage = 0;
+    this.compressedBytes = null;
+    this.compressedSize = null;
+    this.isEncrypted = false;
+    this.signImage = null;
+    this.signPlacements = [];
+    this.signActivePage = 0;
+
+    hideLoading();
+    const results = document.getElementById("results-area");
+    if (results) { results.style.display = "none"; results.innerHTML = ""; }
+    this.render();
+    this.setupEvents();
+    if (!opts?.silent) showToast("🧹 Đã xóa file — sẵn sàng cho file tiếp theo", "success");
   }
 
   // ═══════════════════════════════════════════════════════════════

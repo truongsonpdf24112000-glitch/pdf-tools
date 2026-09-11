@@ -60,7 +60,7 @@ function renderSidebar(activeId) {
     </div>
     <nav class="tool-nav">${nav}</nav>
     <div class="sidebar-footer">
-      <span style="font-size:0.7rem;color:var(--text-muted);">v6.0.0 · 25 tools</span>
+      <span style="font-size:0.7rem;color:var(--text-muted);">v6.0.8 · 25 tools</span>
       <button class="theme-toggle" id="theme-toggle" title="Đổi giao diện">🌙</button>
     </div>`;
 
@@ -195,8 +195,12 @@ function setupKeyboardShortcuts() {
       return;
     }
 
-    // Escape — go home
+    // Escape — go home (v6.0.8: đồng thời xóa file đang load khỏi bộ nhớ
+    // các tool để lần mở lại là trang trống, làm file mới ngay)
     if (e.key === 'Escape') {
+      for (const t of Object.values(toolMap)) {
+        try { t.resetFile?.({ silent: true }); } catch { /* noop */ }
+      }
       showHome();
       return;
     }

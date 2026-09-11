@@ -9,7 +9,7 @@
 //  - <a download>/createObjectURL → Save As dialog của Windows.
 //  - Service worker (sw.js) trả 404 êm — desktop không cần PWA cache.
 
-const { app, BrowserWindow, protocol, session, dialog, shell } = require('electron');
+const { app, BrowserWindow, session, protocol, dialog, shell, ipcMain } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -26,6 +26,12 @@ protocol.registerSchemesAsPrivileged([
     },
   },
 ]);
+
+// ---- v6.0.7: hiệu năng — bật GPU rasterization + zero-copy cho compositor
+// (an toàn với headless test vì smoke đã truyền --disable-gpu riêng) ----
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('enable-zero-copy');
+app.commandLine.appendSwitch('num-raster-threads', '4');
 
 // ---- Đường dẫn tài nguyên ----
 // packaged: resources/web (extraResources), vendor+fonts nằm trong asar (app path)
@@ -99,8 +105,7 @@ function resolveLocal(reqUrl) {
   return { block: true }; // mọi thứ khác: chặn (app offline không cần mạng)
 }
 
-async function serve(win) {
-  win.webContents.on('render-process-gone', (e, d) => console.log('GONE:', JSON.stringify(d)));
+function serve() {
   protocol.handle('app', async (request) => {
     const r = resolveLocal(request.url);
     if (!r || r.block) {
@@ -136,7 +141,8 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      // serviceWorkers: bị chặn qua resolveLocal -> đăng ký SW sẽ fail êm
+      backgroundThrottling: false,
+      preload: path.join(__dirname, 'preload.cjs'),
     },
   });
 
@@ -158,6 +164,32 @@ app.whenReady().then(() => {
   serve();
 
   const ses = session.defaultSession;
+
+  // IPC từ preload: web app bấm <a download> blob/data -> Save As & ghi file
+  ipcMain.handle('desktop-save', async (evt, name, arrayBuf) => {
+    const win = BrowserWindow.fromWebContents(evt.sender) || BrowserWindow.getAllWindows()[0];
+    const safeName = path.basename(String(name || 'download.bin'));
+    const defaultPath = path.join(app.getPath('downloads'), safeName);
+
+    // Test hook: tự lưu không hỏi
+    if (process.env.PDFTOOLS_AUTO_DOWNLOAD) {
+      const dir = process.env.PDFTOOLS_AUTO_DOWNLOAD;
+      fs.mkdirSync(dir, { recursive: true });
+      const p = path.join(dir, safeName);
+      await fs.promises.writeFile(p, Buffer.from(arrayBuf));
+      console.log('SAVED:' + p);
+      return { saved: true, path: p };
+    }
+
+    const { canceled, filePath } = await dialog.showSaveDialog(win, {
+      title: 'Lưu file', defaultPath,
+      filters: [{ name: 'PDF', extensions: ['pdf'] }, { name: 'Tất cả', extensions: ['*'] }],
+    });
+    if (canceled || !filePath) return { saved: false };
+    await fs.promises.writeFile(filePath, Buffer.from(arrayBuf));
+    shell.showItemInFolder(filePath);
+    return { saved: true, path: filePath };
+  });
 
   // "Download" của web app -> Save As dialog
   ses.on('will-download', (event, item) => {

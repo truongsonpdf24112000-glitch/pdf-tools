@@ -1,7 +1,7 @@
 {
   "name": "pdf-tools-desktop",
   "productName": "PDF Tools",
-  "version": "6.0.6",
+  "version": "6.0.8",
   "description": "PDF Tools Desktop - 25 cong cu xu ly PDF chay offline tren may tinh",
   "main": "main.cjs",
   "author": "truongsonpdf24112000-glitch",
@@ -14,7 +14,8 @@
   },
   "devDependencies": {
     "electron": "^31.7.7",
-    "electron-builder": "^24.13.3"
+    "electron-builder": "^24.13.3",
+    "playwright-core": "^1.62.1"
   },
   "build": {
     "appId": "vn.gafo.pdftools",
@@ -25,6 +26,7 @@
     },
     "files": [
       "main.cjs",
+      "preload.cjs",
       "vendor/**",
       "fonts/**",
       "icon_32.png",
@@ -81,7 +83,5 @@
       "artifactName": "PDF-Tools-Portable.exe"
     }
   },
-  "dependencies": {
-    "playwright-core": "^1.62.1"
-  }
+  "dependencies": {}
 }

@@ -41,6 +41,56 @@ class PDFConvertTool {
     this.setupEvents();
   }
 
+  // ─── EVENTS ────────────────────────────────────────────────
+
+  setupEvents() {
+    // v6.0.8: fix bug tiềm ẩn — hàm này được init() gọi nhưng chưa từng
+    // tồn tại trong file (TypeError im lặng, may mà render() chạy trước).
+    // nay dùng cho sự kiện delegate: nút "✕ Xóa file" ở mọi zone compact.
+    // QUAN TRỌNG: capture phase + stopPropagation — zone compact có listener
+    // click→input.click() (mở native file picker); nếu để bubble tới zone thì
+    // bấm ✕ sẽ đồng thời mở dialog chọn file (trên desktop là treo renderer).
+    if (this._resetDelegateBound) return; // #tool-container sống dai — bind 1 lần duy nhất
+    this._resetDelegateBound = true;
+    const container = document.getElementById('tool-container');
+    container.addEventListener('click', (e) => {
+      if (e.target.closest('#reset-file-btn')) {
+        e.stopPropagation();
+        e.preventDefault();
+        this.resetFile();
+      }
+    }, true);
+  }
+
+  /**
+   * Xóa HOÀN TOÀN file/ảnh đã chọn khỏi bộ nhớ, về trạng thái kéo thả ban đầu.
+   */
+  resetFile(opts) {
+    const hasAnything = this.bytes || this.pdfDoc || this.imageFiles.length > 0 ||
+      (this.batchFiles && this.batchFiles.length > 0);
+    if (!hasAnything) return;
+
+    PDFEngine.releaseThumbnails(this.pages);
+    try { this.pdfjsDoc?.destroy(); } catch { /* noop */ }
+
+    // Shared state
+    this.fileName = '';
+    this.fileSize = 0;
+    this.bytes = null;
+    this.pdfDoc = null;
+    this.pdfjsDoc = null;
+    this.pageCount = 0;
+    this.pages = [];
+
+    // Mode-specific state
+    this.imageFiles = [];
+    this.batchFiles = [];
+
+    hideLoading();
+    this.render(); // mỗi mode tự dựng lại zone + events của nó
+    if (!opts?.silent) showToast('🧹 Đã xóa file — sẵn sàng cho file tiếp theo', 'success');
+  }
+
   // ─── RENDER ────────────────────────────────────────────────
 
   render() {
@@ -371,6 +421,7 @@ class PDFConvertTool {
         <span class="sub">${formatFileSize(this.fileSize)} · ${this.pageCount} trang</span>
       </div>
       <button class="change-btn" id="change-file-btn">Đổi file</button>
+      <button class="change-btn danger" id="reset-file-btn" title="Xóa file khỏi bộ nhớ, bắt đầu lại từ đầu">✕ Xóa file</button>
     `;
     document.getElementById('change-file-btn').addEventListener('click', (e) => {
       e.stopPropagation(); document.getElementById('file-input').click();
@@ -466,6 +517,7 @@ class PDFConvertTool {
         <h3>${escapeHtml(this.fileName)}</h3><span class="sub">${formatFileSize(this.fileSize)}</span>
       </div>
       <button class="change-btn" id="change-file-btn">Đổi file</button>
+      <button class="change-btn danger" id="reset-file-btn" title="Xóa file khỏi bộ nhớ, bắt đầu lại từ đầu">✕ Xóa file</button>
     `;
     document.getElementById('change-file-btn').addEventListener('click', (e) => {
       e.stopPropagation(); document.getElementById('file-input').click();
@@ -553,6 +605,7 @@ class PDFConvertTool {
         <h3>${escapeHtml(this.fileName)}</h3><span class="sub">${this.pageCount} trang</span>
       </div>
       <button class="change-btn" id="change-file-btn">Đổi file</button>
+      <button class="change-btn danger" id="reset-file-btn" title="Xóa file khỏi bộ nhớ, bắt đầu lại từ đầu">✕ Xóa file</button>
     `;
     document.getElementById('change-file-btn').addEventListener('click', (e) => {
       e.stopPropagation(); document.getElementById('file-input').click();
@@ -902,6 +955,7 @@ class PDFConvertTool {
         <h3>${escapeHtml(file.name)}</h3><span class="sub">${formatFileSize(file.size)} — sẵn sàng</span>
       </div>
       <button class="change-btn" id="change-file-btn">Đổi file</button>
+      <button class="change-btn danger" id="reset-file-btn" title="Xóa file khỏi bộ nhớ, bắt đầu lại từ đầu">✕ Xóa file</button>
     `;
     document.getElementById('change-file-btn').addEventListener('click', e => {
       e.stopPropagation(); document.getElementById('file-input').click();

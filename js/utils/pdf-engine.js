@@ -46,12 +46,36 @@ export class PDFEngine {
       await page.render({ canvasContext: ctx, viewport }).promise;
       pages.push({
         index: i - 1,
-        thumbnail: canvas.toDataURL('image/png', 0.7),
+        thumbnail: await PDFEngine._canvasToUrl(canvas),
         width: viewport.width,
         height: viewport.height
       });
     }
     return pages;
+  }
+
+  /**
+   * v6.0.7: canvas -> blob URL (JPEG). Nhanh hơn toDataURL PNG ~10 lần
+   * và chiếm vài trăm KB thay vì vài chục MB chuỗi base64.
+   */
+  static _canvasToUrl(canvas) {
+    return new Promise((resolve) => {
+      canvas.toBlob((blob) => {
+        resolve(blob ? URL.createObjectURL(blob) : canvas.toDataURL('image/jpeg', 0.8));
+      }, 'image/jpeg', 0.82);
+    });
+  }
+
+  /**
+   * v6.0.7: giải phóng blob URL của danh sách thumbnail cũ (chống rò bộ nhớ).
+   */
+  static releaseThumbnails(pages) {
+    if (!Array.isArray(pages)) return;
+    for (const p of pages) {
+      if (p && typeof p.thumbnail === 'string' && p.thumbnail.startsWith('blob:')) {
+        try { URL.revokeObjectURL(p.thumbnail); } catch { /* noop */ }
+      }
+    }
   }
 
   /**
@@ -64,7 +88,7 @@ export class PDFEngine {
    * @param {Function} onPage - optional callback(index, thumbnail) per page
    * @returns {Promise<Array<{index, thumbnail, width, height}>>}
    */
-  static async renderThumbnailsWithProgress(pdfjsDoc, scale = 0.3, container = null, onPage = null) {
+  static async renderThumbnailsWithProgress(pdfjsDoc, scale = 0.3, container = null, onPage = null, isCancelled = null) {
     const CHUNK_SIZE = 4;
     const total = pdfjsDoc.numPages;
     const pages = [];
@@ -75,6 +99,12 @@ export class PDFEngine {
     }
 
     for (let i = 1; i <= total; i += CHUNK_SIZE) {
+      // v6.0.8: cho phép caller hủy (nút "Xóa file" giữa lúc đang load)
+      if (isCancelled && isCancelled()) {
+        PDFEngine.releaseThumbnails(pages);
+        if (progressBar) progressBar.remove();
+        return pages;
+      }
       const end = Math.min(i + CHUNK_SIZE - 1, total);
       const chunk = [];
 
@@ -88,7 +118,7 @@ export class PDFEngine {
         await page.render({ canvasContext: ctx, viewport }).promise;
         const thumb = {
           index: j - 1,
-          thumbnail: canvas.toDataURL('image/png', 0.7),
+          thumbnail: await PDFEngine._canvasToUrl(canvas),
           width: viewport.width,
           height: viewport.height
         };

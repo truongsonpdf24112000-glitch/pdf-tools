@@ -160,6 +160,18 @@
   box-shadow: 0 0 12px var(--accent-glow);
 }
 
+/* v6.0.8: nút "✕ Xóa file" — danger variant của change-btn */
+.upload-zone .change-btn.danger {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  color: var(--danger);
+}
+.upload-zone .change-btn.danger:hover {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  border-color: var(--danger);
+  color: var(--danger);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--danger) 35%, transparent);
+}
+
 /* ===== Home hero ===== */
 .home-hero {
   text-align: center;
@@ -319,6 +331,8 @@
   position: relative;
   overflow: hidden;
   animation: cardIn 0.45s var(--ease-out) both;
+  /* v6.0.7: animation chỉ chạy 1 lượt — về sau bỏ để không nhân công compositor */
+  will-change: auto;
 }
 
 .home-tool-card::before {
@@ -377,15 +391,22 @@
 }
 
 .thumbnail-card {
-  background: var(--bg-card);
-  backdrop-filter: var(--glass-blur-sm);
+  /* v6.0.7: nền đặc thay blur — với hàng trăm card trên nền động, per-card
+     backdrop-filter là nguồn nghẽn compositor số 1. Thị giác gần như không đổi. */
+  background: var(--bg-card-solid);
   border: 2px solid var(--glass-border);
   border-radius: var(--radius);
   overflow: hidden;
   cursor: grab;
-  transition: all var(--transition);
+  transition: border-color var(--transition), box-shadow var(--transition), transform var(--transition);
   position: relative;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
+  contain: layout paint style;
 }
+
+/* light theme: nền đặc phiên bản sáng */
+[data-theme="light"] .thumbnail-card { background: var(--bg-card-solid-light); }
 
 .thumbnail-card:hover {
   border-color: var(--accent);
@@ -400,8 +421,7 @@
   position: absolute;
   bottom: 8px;
   right: 8px;
-  background: rgba(8, 12, 26, 0.82);
-  backdrop-filter: blur(8px);
+  background: rgba(8, 12, 26, 0.9);
   color: var(--text-secondary);
   font-size: 0.72rem;
   font-weight: 600;
@@ -724,6 +744,8 @@
   transition: transform 0.3s var(--ease);
   background: var(--bg-card);
   min-height: 100px;
+  will-change: transform;
+  transform: translateZ(0); /* lên layer GPU riêng để xoay mượt */
 }
 
 .rotate-controls {

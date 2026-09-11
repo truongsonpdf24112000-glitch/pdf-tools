@@ -21,9 +21,10 @@ function getJson(port, p) {
 
 (async () => {
   const port = 9400 + Math.floor(Math.random() * 100);
+  const udd = fs.mkdtempSync('/tmp/etudd-');
   let outLog = '';
   const proc = spawn(path.join(appDir, 'node_modules', '.bin', 'electron'),
-    [appDir, '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', `--remote-debugging-port=${port}`],
+    [appDir, '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', `--remote-debugging-port=${port}`, `--user-data-dir=${udd}`],
     { env: { ...env, PDFTOOLS_AUTO_DOWNLOAD: '/tmp/etdl' } });
   proc.stdout.on('data', d => outLog += d.toString());
   proc.stderr.on('data', d => outLog += d.toString());

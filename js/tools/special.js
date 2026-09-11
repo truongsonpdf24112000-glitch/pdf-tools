@@ -131,6 +131,42 @@ class SpecialTools {
   }
 
   // ═══════════════════════════════════════════════════════════════
+  //  RESET FILE — Xóa sạch mọi file/ảnh của tool này, về ban đầu (v6.0.8)
+  // ═══════════════════════════════════════════════════════════════
+
+  resetFile(opts) {
+    const hasAnything = this.fileA || this.fileB || this.batesDoc ||
+      this.repairBytes || this.captures.length > 0;
+    if (!hasAnything) return;
+
+    // Compare
+    for (const o of [this.fileA, this.fileB]) {
+      try { o?.pdfjsDoc?.destroy(); } catch { /* noop */ }
+    }
+    this.fileA = null; this.fileB = null;
+
+    // Bates
+    PDFEngine.releaseThumbnails(this.batesPages);
+    try { this.batesPdfjsDoc?.destroy(); } catch { /* noop */ }
+    this.batesDoc = null; this.batesBytes = null; this.batesPdfjsDoc = null;
+    this.batesPages = []; this.batesFileName = ''; this.batesFileSize = 0;
+
+    // Scan (tắt camera nếu đang bật)
+    if (this.stream) this.stopCamera();
+    if (this.scanSortable) { this.scanSortable.destroy(); this.scanSortable = null; }
+    this.captures = [];
+
+    // Repair
+    this.repairBytes = null; this.repairFileName = ''; this.repairFileSize = 0;
+
+    hideLoading();
+    const r = document.getElementById('results-area');
+    if (r) { r.style.display = 'none'; r.innerHTML = ''; }
+    this.render();
+    if (!opts?.silent) showToast('🧹 Đã xóa file — sẵn sàng cho file tiếp theo', 'success');
+  }
+
+  // ═══════════════════════════════════════════════════════════════
   //  MODE 1: COMPARE — So sánh 2 file PDF
   // ═══════════════════════════════════════════════════════════════
 
@@ -184,11 +220,33 @@ class SpecialTools {
       if (side === 'a') this.fileA = obj; else this.fileB = obj;
       zone.querySelector('.sub').textContent = `${formatFileSize(file.size)} · ${pageCount} trang ✅`;
 
+      // v6.0.8: nút xóa riêng từng file so sánh
+      const delBtn = document.createElement('button');
+      delBtn.className = 'change-btn danger';
+      delBtn.title = 'Xóa file này, chọn file khác';
+      delBtn.textContent = '✕ Xóa';
+      delBtn.addEventListener('click', e => {
+        e.stopPropagation();
+        this.resetCompareSide(side);
+      });
+      zone.appendChild(delBtn);
+
       if (this.fileA && this.fileB) this.showCompareButton();
     } catch (e) {
       zone.querySelector('.sub').textContent = '❌ Lỗi đọc file';
       console.error(e);
     }
+  }
+
+  /** Xóa 1 file (a|b) trong chế độ So sánh. */
+  resetCompareSide(side) {
+    const obj = side === 'a' ? this.fileA : this.fileB;
+    try { obj?.pdfjsDoc?.destroy(); } catch { /* noop */ }
+    if (side === 'a') this.fileA = null; else this.fileB = null;
+    const r = document.getElementById('results-area');
+    if (r) { r.style.display = 'none'; r.innerHTML = ''; }
+    this.render();
+    showToast('🧹 Đã xóa file', 'success');
   }
 
   extractText(doc) {
@@ -359,8 +417,9 @@ class SpecialTools {
   renderBatesConfig() {
     const zone = document.getElementById('bates-upload-zone');
     zone.className = 'upload-zone compact';
-    zone.innerHTML = `<span class="upload-icon">📄</span><div class="upload-text"><h3>${escapeHtml(this.batesFileName)}</h3><span class="sub">${this.batesPages.length} trang</span></div><button class="change-btn" id="bates-chg-btn">Đổi file</button>`;
+    zone.innerHTML = `<span class="upload-icon">📄</span><div class="upload-text"><h3>${escapeHtml(this.batesFileName)}</h3><span class="sub">${this.batesPages.length} trang</span></div><button class="change-btn" id="bates-chg-btn">Đổi file</button><button class="change-btn danger" id="bates-reset-btn" title="Xóa file khỏi bộ nhớ, bắt đầu lại từ đầu">✕ Xóa file</button>`;
     document.getElementById('bates-chg-btn').addEventListener('click', e => { e.stopPropagation(); document.getElementById('bates-file-input').click(); });
+    document.getElementById('bates-reset-btn').addEventListener('click', e => { e.stopPropagation(); this.resetFile(); });
 
     const r = document.getElementById('results-area');
     r.style.display = 'block';
@@ -495,6 +554,7 @@ class SpecialTools {
           ? `<div style="display:flex;gap:12px;margin-top:16px;">
               <div class="form-group" style="flex:1;"><label>Khổ giấy</label>
                 <select id="page-size" class="form-select"><option value="a4" ${this.pageSize === 'a4' ? 'selected' : ''}>A4</option><option value="letter" ${this.pageSize === 'letter' ? 'selected' : ''}>Letter</option><option value="original" ${this.pageSize === 'original' ? 'selected' : ''}>Kích thước gốc</option></select></div>
+              <button class="btn btn-secondary" id="btn-clear-captures" title="Xóa toàn bộ ảnh đã chụp/upload" style="height:42px;align-self:flex-end;">🗑 Xóa hết ảnh</button>
               <button class="btn btn-primary" id="btn-create-pdf" style="flex:1;height:42px;align-self:flex-end;">📄 Tạo PDF (${this.captures.length} ảnh)</button>
             </div>`
           : ''}
@@ -529,6 +589,7 @@ class SpecialTools {
       if (e.target.id === 'btn-capture') { this.capture(); return; }
       if (e.target.id === 'btn-upload-img') { document.getElementById('img-upload').click(); return; }
       if (e.target.id === 'btn-create-pdf') { this.createScanPdf(); return; }
+      if (e.target.id === 'btn-clear-captures') { this.resetFile(); return; }
       if (e.target.classList.contains('btn-delete-scan')) {
         this.captures.splice(parseInt(e.target.dataset.idx), 1);
         this.renderScan(document.getElementById('special-content'));
@@ -727,8 +788,9 @@ class SpecialTools {
   renderRepairResults(issues) {
     const zone = document.getElementById('repair-upload-zone');
     zone.className = 'upload-zone compact';
-    zone.innerHTML = `<span class="upload-icon">📄</span><div class="upload-text"><h3>${escapeHtml(this.repairFileName)}</h3><span class="sub">${formatFileSize(this.repairFileSize)}</span></div><button class="change-btn" id="repair-chg-btn">Đổi file</button>`;
+    zone.innerHTML = `<span class="upload-icon">📄</span><div class="upload-text"><h3>${escapeHtml(this.repairFileName)}</h3><span class="sub">${formatFileSize(this.repairFileSize)}</span></div><button class="change-btn" id="repair-chg-btn">Đổi file</button><button class="change-btn danger" id="repair-reset-btn" title="Xóa file khỏi bộ nhớ, bắt đầu lại từ đầu">✕ Xóa file</button>`;
     document.getElementById('repair-chg-btn').addEventListener('click', e => { e.stopPropagation(); document.getElementById('repair-file-input').click(); });
+    document.getElementById('repair-reset-btn').addEventListener('click', e => { e.stopPropagation(); this.resetFile(); });
 
     const levelIcons = { error: '🔴', warning: '🟡', info: '🔵' };
     const levelColors = { error: 'var(--danger)', warning: 'var(--warning)', info: 'var(--text-muted)' };
