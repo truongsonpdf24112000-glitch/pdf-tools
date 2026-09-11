@@ -1,5 +1,6 @@
 // js/utils/pdf-engine.js — Wrapper for pdf-lib + PDF.js
 import { showToast, showProgress } from './ui-helpers.js';
+import { noteDownload } from './recent.js';
 
 export class PDFEngine {
 
@@ -183,6 +184,7 @@ export class PDFEngine {
     a.click();
     document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+    try { noteDownload(bytes && bytes.length); } catch { /* noop */ }
   }
 
   /**

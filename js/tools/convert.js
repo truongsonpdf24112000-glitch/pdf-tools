@@ -3,13 +3,26 @@ import { PDFEngine } from '../utils/pdf-engine.js';
 import { showToast, showLoading, hideLoading, formatFileSize, escapeHtml } from '../utils/ui-helpers.js';
 import { getBackendUrl } from '../utils/config.js';
 
-const MODES = [
+export const MODES = [
   { id: 'pdf-to-office', label: 'PDF→Office', icon: '📄➡️📝', desc: 'PDF sang Word, Excel, PowerPoint' },
   { id: 'office-to-pdf', label: 'Office→PDF', icon: '📝➡️📄', desc: 'Word, Excel, PowerPoint sang PDF' },
   { id: 'pdf-to-jpg',    label: 'PDF→Ảnh',   icon: '📄➡️🖼️', desc: 'PDF sang JPG hoặc PNG' },
   { id: 'jpg-to-pdf',    label: 'Ảnh→PDF',   icon: '🖼️➡️📄', desc: 'JPG, PNG sang PDF' },
   { id: 'html-to-pdf',   label: 'HTML→PDF',  icon: '🌐➡️📄', desc: 'Trang web hoặc code HTML sang PDF' },
 ];
+const TOOL_ID = 'convert';
+const TOOL_LABEL = 'Chuyển đổi định dạng';
+// recent-hook — ghi hồ sơ làm việc cục bộ (localStorage, không rời máy)
+function noteRecent(self, { pages } = {}) {
+  try {
+    import('../utils/recent.js').then(m => m.noteOpen({
+      tool: TOOL_ID, toolLabel: TOOL_LABEL,
+      name: self.fileName, size: self.fileSize || 0,
+      pages: pages ?? self.pageCount ?? (self.pages ? self.pages.length : 0),
+    }));
+  } catch { /* noop */ }
+}
+
 
 class PDFConvertTool {
   constructor() {
@@ -160,6 +173,7 @@ class PDFConvertTool {
         if (this.validateOfficeFile(file)) {
           this.fileName = file.name;
           this.fileSize = file.size;
+          noteRecent(this, { pages: 0 }); // recent-hook
           file.arrayBuffer().then(buf => {
             this.bytes = new Uint8Array(buf);
             this.showOfficeToPdfSelection();
@@ -187,6 +201,7 @@ class PDFConvertTool {
         if (this.validateOfficeFile(file)) {
           this.fileName = file.name;
           this.fileSize = file.size;
+          noteRecent(this, { pages: 0 }); // recent-hook
           file.arrayBuffer().then(buf => {
             this.bytes = new Uint8Array(buf);
             this.showOfficeToPdfSelection();
@@ -258,6 +273,7 @@ class PDFConvertTool {
           if (f) {
             this.fileName = f.name;
             this.fileSize = f.size;
+            noteRecent(this, { pages: 0 }); // recent-hook
             f.arrayBuffer().then(buf => {
               this.bytes = new Uint8Array(buf);
               this.showOfficeToPdfSelection();
@@ -403,6 +419,7 @@ class PDFConvertTool {
       this.pdfDoc = pdfDoc; this.pdfjsDoc = pdfjsDoc;
       this.bytes = bytes; this.pageCount = pageCount;
       this.fileName = file.name; this.fileSize = file.size;
+      noteRecent(this); // recent-hook
       hideLoading();
       this.showPdfToOfficeSelection();
     } catch (err) {
@@ -588,6 +605,7 @@ class PDFConvertTool {
       this.pdfDoc = result.pdfDoc; this.pdfjsDoc = result.pdfjsDoc;
       this.bytes = result.bytes; this.pageCount = result.pageCount;
       this.fileName = file.name; this.pages = pages;
+      noteRecent(this, { pages }); // recent-hook
       hideLoading();
       this.showPdfToJpgSelection();
     } catch (err) {
@@ -946,6 +964,7 @@ class PDFConvertTool {
     const ext = '.' + file.name.split('.').pop().toLowerCase();
     if (!['.html', '.htm'].includes(ext)) { showToast('Vui lòng chọn file HTML', 'error'); return; }
     this.fileName = file.name; this.fileSize = file.size;
+    noteRecent(this, { pages: 0 }); // recent-hook
     this.bytes = new Uint8Array(await file.arrayBuffer());
     const zone = document.getElementById('upload-zone');
     zone.className = 'upload-zone compact';
@@ -1026,4 +1045,7 @@ class PDFConvertTool {
 }
 
 const tool = new PDFConvertTool();
+// v6.1: chọn chế độ từ trang chủ (chỉ đổi this.mode — init()/render() vẽ lại đúng nút active)
+tool.setMode = function (id) { try { if (MODES.some(m => m.id === id)) this.mode = id; } catch { /* noop */ } };
+
 export default tool;

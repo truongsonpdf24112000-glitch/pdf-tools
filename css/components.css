@@ -1392,3 +1392,144 @@ input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px;
   .mode-btn { padding: 10px 8px; gap: 2px; font-size: 0.72rem; }
   .mode-btn .mode-icon { font-size: 1.1rem; }
 }
+
+/* ============================================================
+   v6.1 HOME mở rộng: lưới 25 tool + tìm kiếm + gần đây + phím tắt
+   ============================================================ */
+.home-section {
+  max-width: 1080px;
+  margin: 0 auto 40px;
+  padding: 0 4px;
+  animation: heroFadeIn 0.7s var(--ease-out) 0.35s both;
+}
+
+.home-section-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 16px; flex-wrap: wrap; margin-bottom: 14px;
+}
+
+.home-section-head h2 {
+  font-size: 1.05rem; font-weight: 700; color: var(--text-primary);
+  letter-spacing: -0.01em; white-space: nowrap;
+}
+
+.home-search {
+  flex: 1; min-width: 220px; max-width: 360px;
+  background: var(--bg-input);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-size: 0.85rem;
+  padding: 9px 14px;
+  transition: border-color var(--transition), box-shadow var(--transition);
+}
+.home-search:focus {
+  outline: none; border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.home-search::placeholder { color: var(--text-muted); }
+.home-search::-webkit-search-cancel-button { filter: grayscale(1) invert(0.6); }
+
+/* --- lưới tool --- */
+.home-tool-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 10px;
+}
+
+.home-tool {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
+  text-align: left;
+  background: var(--bg-card);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-sm);
+  padding: 13px 14px;
+  cursor: pointer;
+  transition: all var(--transition);
+  position: relative;
+  overflow: hidden;
+}
+.home-tool::after {
+  content: ''; position: absolute; inset: auto -20% -60% -20%; height: 70%;
+  background: radial-gradient(ellipse at bottom, var(--accent-glow), transparent 70%);
+  opacity: 0; transition: opacity var(--transition); pointer-events: none;
+}
+.home-tool:hover {
+  border-color: rgba(255, 107, 94, 0.35);
+  background: var(--bg-card-hover);
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-sm);
+}
+.home-tool:hover::after { opacity: 0.6; }
+
+.home-tool .ht-icon { font-size: 1.25rem; line-height: 1; }
+.home-tool .ht-name {
+  font-weight: 600; font-size: 0.85rem; color: var(--text-primary);
+  font-family: var(--font-display);
+}
+.home-tool .ht-group {
+  font-size: 0.68rem; color: var(--text-muted);
+  text-transform: uppercase; letter-spacing: 0.06em;
+}
+
+.home-search-empty {
+  grid-column: 1 / -1;
+  color: var(--text-muted); font-size: 0.85rem;
+  padding: 18px 6px; text-align: center;
+}
+
+/* --- file gần đây --- */
+.home-recent-list { display: flex; flex-direction: column; gap: 8px; }
+
+.home-recent {
+  display: flex; align-items: center; gap: 13px;
+  width: 100%;
+  background: var(--bg-card);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-sm);
+  padding: 11px 15px;
+  cursor: pointer; text-align: left;
+  transition: all var(--transition);
+}
+.home-recent:hover {
+  border-color: rgba(255, 107, 94, 0.35);
+  background: var(--bg-card-hover);
+  transform: translateX(3px);
+}
+.home-recent .hr-icon { font-size: 1.2rem; flex: 0 0 auto; }
+.home-recent .hr-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.home-recent .hr-name {
+  font-weight: 600; font-size: 0.86rem; color: var(--text-primary);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.home-recent .hr-sub {
+  font-size: 0.72rem; color: var(--text-muted);
+  font-family: var(--font-mono);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.home-recent .hr-go {
+  flex: 0 0 auto; font-size: 0.75rem; font-weight: 600;
+  color: var(--accent); opacity: 0.75;
+  transition: opacity var(--transition), transform var(--transition);
+}
+.home-recent:hover .hr-go { opacity: 1; transform: translateX(2px); }
+
+/* --- phím tắt --- */
+.home-keys {
+  display: flex; flex-wrap: wrap; gap: 8px 22px;
+  font-size: 0.8rem; color: var(--text-secondary);
+}
+.home-keys span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.home-keys kbd {
+  font-family: var(--font-mono); font-size: 0.7rem; font-weight: 600;
+  background: var(--bg-input); color: var(--text-primary);
+  border: 1px solid var(--glass-border);
+  border-bottom-width: 2px;
+  border-radius: 6px; padding: 2px 7px;
+}
+
+@media (max-width: 768px) {
+  .home-tool-grid { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .home-section { margin-bottom: 28px; }
+  .home-search { max-width: none; }
+}

@@ -1,7 +1,7 @@
 {
   "name": "pdf-tools-desktop",
   "productName": "PDF Tools",
-  "version": "6.1.0",
+  "version": "6.1.1",
   "description": "PDF Tools Desktop - 25 cong cu xu ly PDF chay offline tren may tinh",
   "main": "main.cjs",
   "author": "truongsonpdf24112000-glitch",

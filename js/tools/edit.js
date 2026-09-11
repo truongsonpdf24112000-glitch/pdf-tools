@@ -2,7 +2,7 @@
 import { PDFEngine } from '../utils/pdf-engine.js';
 import { showToast, showLoading, hideLoading, formatFileSize, showProgress, escapeHtml } from '../utils/ui-helpers.js';
 
-const MODES = [
+export const MODES = [
   { id: 'unified', label: 'Tất cả', icon: '🎛️', desc: 'Sắp xếp, xoay, xóa, tách — tất cả trong một' },
   { id: 'reorder', label: 'Sắp xếp', icon: '📑', desc: 'Kéo thả để sắp xếp lại thứ tự trang' },
   { id: 'merge',   label: 'Trộn',   icon: '🔀', desc: 'Gộp nhiều file PDF thành một' },
@@ -282,6 +282,11 @@ class PDFEditTool {
       this.rotations = new Map();
       this.deletedPages = new Set();
 
+      try {
+        import('../utils/recent.js').then(m =>
+          m.noteOpen({ tool: 'edit', toolLabel: 'Chỉnh sửa PDF', name: this.fileName, size: this.fileSize, pages: pages.length }));
+      } catch { /* noop */ }
+
       this.renderSingleResults();
     } catch (err) {
       console.error('PDF load error:', err);
@@ -393,7 +398,7 @@ class PDFEditTool {
     results.innerHTML = `
       <div class="toolbar unified-toolbar" style="flex-wrap:wrap;gap:10px;">
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-          <span class="page-count">📑 ${pages.length} trang</span>
+          <span class="page-count">📑 ${pages.length} trang${this.fileSize ? ' · ' + formatFileSize(this.fileSize) : ''}</span>
           <span style="color:var(--text-muted);font-size:0.75rem;">·</span>
           <button class="btn btn-secondary btn-xs" id="btn-rot-left-all" title="Xoay trái tất cả">↺ Xoay</button>
           <button class="btn btn-secondary btn-xs" id="btn-rot-right-all" title="Xoay phải tất cả">↻ Xoay</button>
@@ -914,7 +919,7 @@ class PDFEditTool {
     results.innerHTML = `
       <div class="toolbar" style="flex-wrap:wrap;gap:12px;">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="page-count">📑 ${pages.length} trang</span>
+          <span class="page-count">📑 ${pages.length} trang${this.fileSize ? ' · ' + formatFileSize(this.fileSize) : ''}</span>
           ${hasRotations ? `<span style="font-size:0.8rem;color:var(--accent);">(${rotations.size} trang đã xoay)</span>` : ''}
           <span style="color:var(--text-muted);font-size:0.78rem;">·</span>
           <button class="btn btn-secondary btn-sm" id="btn-rotate-all-left" title="Xoay tất cả sang trái 90°">↺ Xoay tất cả</button>
@@ -2020,4 +2025,7 @@ class PDFEditTool {
 }
 
 const tool = new PDFEditTool();
+// v6.1: chọn chế độ từ trang chủ (chỉ đổi this.mode — init()/render() vẽ lại đúng nút active)
+tool.setMode = function (id) { try { if (MODES.some(m => m.id === id)) this.mode = id; } catch { /* noop */ } };
+
 export default tool;

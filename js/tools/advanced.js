@@ -3,7 +3,7 @@ import { PDFEngine } from "../utils/pdf-engine.js";
 import { showToast, showLoading, hideLoading, formatFileSize } from "../utils/ui-helpers.js";
 import { getBackendUrl } from "../utils/config.js";
 
-const MODES = [
+export const MODES = [
   { id: "crop",          label: "Cắt lề",        icon: "✂️", desc: "Cắt lề trang PDF — loại bỏ khoảng trắng thừa" },
   { id: "watermark",     label: "Watermark",     icon: "💧", desc: "Thêm watermark text hoặc logo vào PDF" },
   { id: "header-footer", label: "Header/Footer", icon: "📋", desc: "Thêm đầu trang và chân trang" },
@@ -16,6 +16,19 @@ const MODES = [
   { id: "extract-img",   label: "Trích xuất ảnh", icon: "🖼️", desc: "Trích xuất tất cả ảnh từ PDF" },
   { id: "sign",          label: "Ký & Đóng dấu", icon: "✍️", desc: "Ký tên hoặc đóng dấu lên PDF" },
 ];
+const TOOL_ID = 'advanced';
+const TOOL_LABEL = 'Công cụ nâng cao';
+// recent-hook — ghi hồ sơ làm việc cục bộ (localStorage, không rời máy)
+function noteRecent(self, { pages } = {}) {
+  try {
+    import('../utils/recent.js').then(m => m.noteOpen({
+      tool: TOOL_ID, toolLabel: TOOL_LABEL,
+      name: self.fileName, size: self.fileSize || 0,
+      pages: pages ?? self.pageCount ?? (self.pages ? self.pages.length : 0),
+    }));
+  } catch { /* noop */ }
+}
+
 
 class PDFAdvancedTool {
   constructor() {
@@ -241,6 +254,7 @@ class PDFAdvancedTool {
       this.pages = pages;
       this.fileName = file.name;
       this.fileSize = file.size;
+      noteRecent(this); // recent-hook
 
       // Reset mode-specific state
       this.cropValues = { top: 0, right: 0, bottom: 0, left: 0 };
@@ -1675,4 +1689,7 @@ class PDFAdvancedTool {
 }
 
 const tool = new PDFAdvancedTool();
+// v6.1: chọn chế độ từ trang chủ (chỉ đổi this.mode — init()/render() vẽ lại đúng nút active)
+tool.setMode = function (id) { try { if (MODES.some(m => m.id === id)) this.mode = id; } catch { /* noop */ } };
+
 export default tool;

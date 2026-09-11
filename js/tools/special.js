@@ -2,12 +2,25 @@
 import { PDFEngine } from '../utils/pdf-engine.js';
 import { showToast, showLoading, hideLoading, formatFileSize, escapeHtml } from '../utils/ui-helpers.js';
 
-const MODES = [
+export const MODES = [
   { id: 'compare', label: 'So sánh', icon: '🔍', desc: 'So sánh 2 file PDF, line-by-line diff, % khớp' },
   { id: 'bates',   label: 'Bates',   icon: '🔢', desc: 'Đánh số Bates — tài liệu pháp lý, chứng từ' },
   { id: 'scan',    label: 'Scan',    icon: '📸', desc: 'Chụp ảnh / upload ảnh, tạo PDF' },
   { id: 'repair',  label: 'Sửa lỗi', icon: '🔧', desc: 'Sửa PDF bị lỗi, hỏng, không mở được' },
 ];
+const TOOL_ID = 'special';
+const TOOL_LABEL = 'Công cụ chuyên dụng';
+// recent-hook — ghi hồ sơ làm việc cục bộ (localStorage, không rời máy)
+function noteRecent(self, { pages } = {}) {
+  try {
+    import('../utils/recent.js').then(m => m.noteOpen({
+      tool: TOOL_ID, toolLabel: TOOL_LABEL,
+      name: self.fileName, size: self.fileSize || 0,
+      pages: pages ?? self.pageCount ?? (self.pages ? self.pages.length : 0),
+    }));
+  } catch { /* noop */ }
+}
+
 
 class SpecialTools {
   constructor() {
@@ -406,6 +419,7 @@ class SpecialTools {
       this.batesPages = pages;
       this.batesFileName = file.name;
       this.batesFileSize = file.size;
+      noteRecent({ fileName: file.name, fileSize: file.size, pageCount: pages.length }); // recent-hook
       hideLoading();
       this.renderBatesConfig();
     } catch (e) {
@@ -760,6 +774,7 @@ class SpecialTools {
       this.repairBytes = bytes;
       this.repairFileName = file.name;
       this.repairFileSize = file.size;
+      noteRecent({ fileName: file.name, fileSize: file.size, pageCount: 0 }); // recent-hook
 
       const issues = this.detectIssues(bytes);
       hideLoading();
@@ -933,4 +948,7 @@ class SpecialTools {
 }
 
 const tool = new SpecialTools();
+// v6.1: chọn chế độ từ trang chủ (chỉ đổi this.mode — init()/render() vẽ lại đúng nút active)
+tool.setMode = function (id) { try { if (MODES.some(m => m.id === id)) this.mode = id; } catch { /* noop */ } };
+
 export default tool;

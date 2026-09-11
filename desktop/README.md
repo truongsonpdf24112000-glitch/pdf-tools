@@ -41,3 +41,28 @@ Push `desktop/**` lên main hoặc chạy workflow **Build Desktop App (Windows)
 Main process (`main.cjs`) phục vụ nguyên bộ web app qua custom scheme `app://web/`
 (secure origin → fetch/Worker/showSaveFilePicker hoạt động) và chuyển hướng mọi
 yêu cầu CDN sang file local, kể cả trong production build (extraResources).
+
+## Vỏ desktop "Aerial Deck" (v6.1)
+
+`desktop/shell/` chứa titlebar tùy biến KHÔNG nằm trong repo web: main process
+tiêm `shell.css + shell.js` vào index.html ngay khi phục vụ (host `app://desktop-shell/`).
+
+| Thành phần | Nguồn |
+|---|---|
+| Titlebar kính 46px + file tape (tên/số trang/nhóm/dung lượng) | `shell/shell.js` — chỉ ĐỌC DOM app, poll 600ms |
+| Nền núi Aerial-Ember cuộn 90s | `shell/bg_ember.jpg` (ảnh html5up Aerial, color-grade sang Ember Ink) |
+| Splash + logo pulse | `shell/shell.js`, tự gỡ ≤3.5s |
+| Kéo-thả file toàn cửa sổ | bắt `dragover/drop` ở window, route qua `__pendingPdfFile` |
+| Menu native Tệp/Xem/Trợ giúp | `buildMenu()` trong main.cjs — Alt để hiện |
+| Nút min/max/close | IPC `dt-win` (preload `__pdfDesktop.winControl`) |
+
+Test vỏ: `node shell-test.cjs` (8 bước, chạy được cả `OFFLINE=1`).
+Theme sáng tự ẩn núi theo chủ đích (ember-trên-trắng = lệch hệ màu).
+
+## Trang chủ chung (web + desktop) v6.1
+
+Trang chủ hiển thị: lưới **đủ 25 công cụ** (click vào thẳng tool + đúng chế độ),
+ô tìm kiếm (không dấu cũng khớp), "Gần đây trên máy này" (tên · dung lượng ·
+số trang · tool · thời gian) và bộ đếm sử dụng. Toàn bộ chỉ lưu `localStorage`
+trên máy — không network, không gửi đi đâu (`js/utils/recent.js`).
+Test: `node /opt/data/scripts/test-home.cjs` (Playwright, 7 bước).
