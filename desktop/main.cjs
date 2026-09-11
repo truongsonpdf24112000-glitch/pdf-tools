@@ -9,7 +9,7 @@
 //  - <a download>/createObjectURL → Save As dialog của Windows.
 //  - Service worker (sw.js) trả 404 êm — desktop không cần PWA cache.
 
-const { app, BrowserWindow, session, protocol, dialog, shell, ipcMain } = require('electron');
+const { app, BrowserWindow, session, protocol, dialog, shell, ipcMain, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -64,13 +64,21 @@ function resolveLocal(reqUrl) {
   const host = u.hostname.toLowerCase();
   const pathname = decodeURIComponent(u.pathname || '/');
 
+  if (host === 'desktop-shell') {
+    // vỏ desktop (shell.css, shell.js, bg_ember.jpg) — không nằm trong repo web
+    const rel = pathname.replace(/^\//, '') || 'shell.css';
+    const p = path.normalize(path.join(ASSETS_DIR, 'shell', rel));
+    if (!p.startsWith(path.normalize(path.join(ASSETS_DIR, 'shell')))) return { block: true };
+    return { file: p };
+  }
+
   if (host === 'web') {
     // PWA: chặn sw đăng ký + manifest (không có worker scope hợp lệ trên app://)
     if (/^\/(sw\.js|manifest\.json)$/.test(pathname)) return { block: true };
     const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\//, '');
     const p = path.normalize(path.join(WEB_ROOT, rel));
     if (!p.startsWith(path.normalize(WEB_ROOT))) return { block: true };
-    return { file: p };
+    return { file: p, shell: rel === 'index.html' };
   }
 
   if (host === 'unpkg.com' || host === 'cdn.jsdelivr.net') {
@@ -105,6 +113,18 @@ function resolveLocal(reqUrl) {
   return { block: true }; // mọi thứ khác: chặn (app offline không cần mạng)
 }
 
+// v6.1 shell: tiêm vỏ desktop (titlebar kính + nền Aerial + splash) vào index.html
+// ngay tại chỗ phục vụ — repo web gốc KHÔNG đổi một dòng.
+const SHELL_HEAD = [
+  '<link rel="stylesheet" href="app://desktop-shell/shell.css">',
+  '<script src="app://desktop-shell/shell.js"></script>',
+].join('\n');
+
+function injectShell(html) {
+  if (/<\/head>/i.test(html)) return html.replace(/<\/head>/i, SHELL_HEAD + '\n</head>');
+  return SHELL_HEAD + '\n' + html;
+}
+
 function serve() {
   protocol.handle('app', async (request) => {
     const r = resolveLocal(request.url);
@@ -112,6 +132,17 @@ function serve() {
       return new Response('', { status: 404 });
     }
     try {
+      if (r.shell) {
+        const html = await fs.promises.readFile(r.file, 'utf8');
+        return new Response(injectShell(html), {
+          status: 200,
+          headers: {
+            'Content-Type': mimeFor(r.file),
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': 'no-cache',
+          },
+        });
+      }
       const buf = await fs.promises.readFile(r.file);
       return new Response(buf, {
         status: 200,
@@ -127,6 +158,54 @@ function serve() {
   });
 }
 
+function buildMenu(win) {
+  // Menu native Windows: Tệp / Xem / Trợ giúp (ẩn bằng autoHideMenuBar, Alt để hiện)
+  const template = [
+    {
+      label: 'Tệp',
+      submenu: [
+        {
+          label: 'Mở file PDF…', accelerator: 'CmdOrCtrl+O', click: () => {
+            win.webContents.executeJavaScript("(function(){var i=document.getElementById('home-file-input')||document.getElementById('file-input');if(i)i.click();})()");
+          },
+        },
+        {
+          label: 'Lưu / Tải kết quả', accelerator: 'CmdOrCtrl+S', click: () => {
+            win.webContents.executeJavaScript("(function(){var b=document.getElementById('btn-action');if(b&&!b.disabled)b.click();})()");
+          },
+        },
+        { type: 'separator' },
+        { label: 'Đóng', role: 'quit' },
+      ],
+    },
+    {
+      label: 'Xem',
+      submenu: [
+        { label: 'Reload', role: 'reload' },
+        { label: 'Phóng to / thu nhỏ', accelerator: 'CmdOrCtrl+Plus', click: () => { win.webContents.setZoomLevel(win.webContents.getZoomLevel() + 0.5); } },
+        { label: 'Zoom mặc định', accelerator: 'CmdOrCtrl+0', click: () => { win.webContents.setZoomLevel(0); } },
+        { label: 'Toàn màn hình', accelerator: 'F11', click: () => { win.setFullScreen(!win.isFullScreen()); } },
+        { type: 'separator' },
+        { label: 'Công cụ cho nhà phát triển', role: 'toggleDevTools' },
+      ],
+    },
+    {
+      label: 'Trợ giúp',
+      submenu: [
+        {
+          label: 'Giới thiệu PDF Tools',
+          click: () => dialog.showMessageBox(win, {
+            type: 'info', title: 'PDF Tools Desktop', buttons: ['OK'],
+            message: 'PDF Tools — 25 công cụ xử lý PDF offline',
+            detail: 'File của bạn không bao giờ rời khỏi máy.\nMIT License · v6.1',
+          }),
+        },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 1440,
@@ -136,6 +215,9 @@ function createWindow() {
     backgroundColor: '#0b1020',
     autoHideMenuBar: true,
     title: 'PDF Tools',
+    // v6.1: vỏ desktop tự vẽ titlebar (shell.css/js) — ẩn thanh tiêu đề,
+    // giữ viền resize + bo góc Win11 (titleBarStyle:'hidden' trên Windows)
+    titleBarStyle: 'hidden',
     icon: path.join(__dirname, 'build', 'icon.png'),
     webPreferences: {
       contextIsolation: true,
@@ -147,6 +229,7 @@ function createWindow() {
   });
 
   win.loadURL('app://web/index.html');
+  buildMenu(win);
   win.webContents.on('render-process-gone', (e, details) => {
     console.log('RENDERER-GONE:', JSON.stringify(details));
   });
@@ -164,6 +247,28 @@ app.whenReady().then(() => {
   serve();
 
   const ses = session.defaultSession;
+
+  // v6.1 IPC: nút min/max/close trên titlebar tự vẽ + mở menu native
+  ipcMain.handle('dt-win', (evt, action) => {
+    const win = BrowserWindow.fromWebContents(evt.sender) || BrowserWindow.getAllWindows()[0];
+    if (!win) return false;
+    if (action === 'min') win.minimize();
+    else if (action === 'max') {
+      if (win.isMaximized()) win.unmaximize(); else win.maximize();
+    } else if (action === 'close') win.close();
+    return win.isMaximized();
+  });
+  ipcMain.handle('dt-maximized', (evt) => {
+    const win = BrowserWindow.fromWebContents(evt.sender);
+    return win ? win.isMaximized() : false;
+  });
+  ipcMain.handle('dt-menu', (evt) => {
+    const win = BrowserWindow.fromWebContents(evt.sender) || BrowserWindow.getAllWindows()[0];
+    if (!win) return false;
+    // autoHideMenuBar: Alt mới hiện. Toggle menu bar native (tự ẩn khi click ngoài)
+    win.setMenuBarVisibility(!win.isMenuBarVisible());
+    return true;
+  });
 
   // IPC từ preload: web app bấm <a download> blob/data -> Save As & ghi file
   ipcMain.handle('desktop-save', async (evt, name, arrayBuf) => {

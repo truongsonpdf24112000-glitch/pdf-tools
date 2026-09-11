@@ -1,0 +1,152 @@
+/* shell.css — VỎ DESKTOP "AERIAL DECK" (V4) — CHỈ tồn tại trong Electron.
+   Không nằm trong repo web; main.cjs tiêm qua insertCSS mỗi lần trang app://web
+   load xong. App gốc (index.html, css/, js/tools/) KHÔNG bị sửa một dòng nào. */
+
+/* ---------- khung: chừa chỗ cho titlebar 46px + nền trong suốt ---------- */
+html, body { background: transparent !important; }
+body { padding-top: 46px !important; }
+#app { min-height: calc(100vh - 46px) !important; position: relative; z-index: 1; }
+/* sidebar dính dưới chrome (scroll không chui tọt vào titlebar) */
+#sidebar { top: 46px !important; height: calc(100vh - 46px) !important; }
+#app-footer { background: transparent !important; position: relative; z-index: 1; }
+#tool-container { background: transparent !important; }
+[data-theme="dark"] #sidebar { background: rgba(11, 16, 32, 0.62) !important; }
+[data-theme="light"] body { background: var(--bg-primary) !important; }
+
+/* ---------- nền Aerial-Ember: rặng núi cuộn ngang (duy nhất transform = nhẹ) ---------- */
+.dt-aerial {
+  position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 0;
+  overflow: hidden; pointer-events: none;
+}
+.dt-aerial::before {
+  content: ""; position: absolute; top: 0; left: 0;
+  height: 100%; width: calc(100% + 1500px);
+  background: url('bg_ember.jpg') bottom left repeat-x;
+  background-size: auto 78%;
+  will-change: transform;
+  animation: dtDrift 90s linear infinite;
+}
+@keyframes dtDrift { from { transform: translate3d(0,0,0); } to { transform: translate3d(-1500px,0,0); } }
+.dt-veil {
+  position: fixed; inset: 0; z-index: 0; pointer-events: none;
+  background: linear-gradient(180deg, rgba(11,16,32,.62) 0%, rgba(11,16,32,.28) 42%, rgba(11,16,32,.48) 100%);
+}
+@media (prefers-reduced-motion: reduce) { .dt-aerial::before { animation: none; } }
+
+/* ---------- chrome (titlebar kính mờ + file tape) ---------- */
+.dt-chrome {
+  position: fixed; top: 0; left: 0; right: 0; height: 46px; z-index: 10000;
+  display: flex; align-items: center; gap: 14px; padding: 0 14px;
+  background: rgba(15, 21, 48, 0.66);
+  backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+  border-bottom: 1px solid rgba(255,255,255,.09);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.06);
+  color: #f2f4ff; font-family: 'Inter', system-ui, sans-serif; user-select: none;
+}
+.dt-chrome::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px;
+  background: linear-gradient(90deg, #ff6b5e, #ffb347, #ffc24d); opacity: .55;
+}
+.dt-chrome.busy::after { opacity: 1; animation: dtBar 1s ease-in-out infinite alternate; }
+@keyframes dtBar { 0% { opacity: .35; } 100% { opacity: 1; } }
+
+.dt-chrome-drag { -webkit-app-region: drag; flex: 1; display: flex; align-items: center; gap: 14px; height: 100%; min-width: 0; }
+.dt-brand { display: flex; align-items: center; gap: 10px; }
+.dt-mark {
+  width: 24px; height: 24px; border-radius: 9px; display: grid; place-items: center;
+  background: linear-gradient(120deg, #ff6b5e 0%, #ff9a4d 45%, #ffc24d 100%);
+  box-shadow: 0 4px 14px rgba(255,122,89,.35);
+  font-family: 'Space Grotesk', 'Inter', sans-serif; font-weight: 700; font-size: 12px; color: #2a1206; line-height: 1;
+}
+.dt-brandtxt {
+  font-family: 'Space Grotesk', 'Inter', sans-serif; font-weight: 600; font-size: 12px;
+  letter-spacing: .13em; text-transform: uppercase; color: #e9edff; white-space: nowrap;
+}
+
+.dt-tape {
+  display: flex; align-items: center; height: 28px; border-radius: 999px; overflow: hidden;
+  border: 1px solid rgba(255,255,255,.09); background: rgba(9,13,28,.55);
+  backdrop-filter: blur(8px); -webkit-app-region: no-drag; min-width: 0;
+}
+.dt-tcell {
+  display: flex; align-items: center; gap: 7px; padding: 0 13px; height: 100%;
+  font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: #a6adcc; white-space: nowrap;
+}
+.dt-tcell + .dt-tcell { border-left: 1px solid rgba(255,255,255,.06); }
+.dt-tcell b { color: #eef1ff; font-weight: 600; }
+.dt-dot { width: 5px; height: 5px; border-radius: 50%; background: #6b7396; flex: 0 0 5px; }
+.dt-dot.g { background: #2dd4bf; box-shadow: 0 0 8px #2dd4bf; }
+.dt-dot.a { background: #ffb347; box-shadow: 0 0 8px #ffb347; }
+
+/* ---------- nút cửa sổ ---------- */
+.dt-window-controls { display: flex; align-items: center; gap: 6px; height: 100%; -webkit-app-region: no-drag; }
+.dt-wbtn {
+  width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center;
+  color: #c6cce8; border: 1px solid transparent; background: transparent; cursor: default;
+  transition: background .15s ease, color .15s ease, border-color .15s ease;
+}
+.dt-wbtn:hover { background: rgba(255,255,255,.08); color: #fff; border-color: rgba(255,255,255,.09); }
+.dt-wbtn.close:hover { background: #ff5c72; color: #fff; border-color: #ff5c72; }
+.dt-wbtn svg { display: block; }
+
+/* ---------- lớp phủ khi kéo file vào cửa sổ ---------- */
+.dt-drop-hint {
+  position: fixed; left: 8px; right: 8px; top: 54px; bottom: 8px; z-index: 9999;
+  display: none; place-items: center; pointer-events: none;
+  border: 2px dashed rgba(255,154,77,.75); border-radius: 18px;
+  background: rgba(11,16,32,.55); backdrop-filter: blur(6px);
+  color: #ffd9c9; font-family: 'Space Grotesk', 'Inter', sans-serif;
+  font-size: 20px; letter-spacing: .04em; text-align: center;
+}
+.dt-drop-hint.show { display: grid; }
+
+/* ---------- toàn màn hình: ẩn chrome ---------- */
+html.dt-fs .dt-chrome { display: none; }
+html.dt-fs body { padding-top: 0 !important; }
+
+/* ---------- splash (mở app: núi zoom chậm + logo ember) ---------- */
+#dt-splash {
+  position: fixed; inset: 0; z-index: 10001; display: grid; place-items: center;
+  background: #0b1020 url('bg_ember.jpg') bottom left repeat-x;
+  background-size: auto 78%;
+  animation: dtSpZoom 1.1s var(--ease-out, cubic-bezier(.16,1,.3,1)) forwards;
+  transition: opacity .5s ease;
+}
+@keyframes dtSpZoom { from { background-size: auto 86%; } to { background-size: auto 78%; } }
+#dt-splash.out { opacity: 0; pointer-events: none; }
+#dt-splash::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(180deg, rgba(11,16,32,.72) 0%, rgba(11,16,32,.3) 45%, rgba(11,16,32,.55) 100%);
+}
+.dt-sp-inner { position: relative; z-index: 1; text-align: center; font-family: 'Inter', system-ui, sans-serif; }
+.dt-sp-mark {
+  width: 64px; height: 64px; margin: 0 auto 18px; border-radius: 20px; display: grid; place-items: center;
+  background: linear-gradient(120deg, #ff6b5e 0%, #ff9a4d 45%, #ffc24d 100%);
+  font-family: 'Space Grotesk', 'Inter', sans-serif; font-weight: 700; font-size: 30px; color: #2a1206;
+  box-shadow: 0 0 0 1px rgba(255,255,255,.14) inset, 0 10px 40px rgba(255,122,89,.45);
+  animation: dtSpPulse 1.6s ease-in-out infinite alternate;
+}
+@keyframes dtSpPulse { from { box-shadow: 0 0 0 1px rgba(255,255,255,.14) inset, 0 10px 34px rgba(255,122,89,.35); } to { box-shadow: 0 0 0 1px rgba(255,255,255,.14) inset, 0 14px 54px rgba(255,122,89,.6); } }
+.dt-sp-name {
+  font-family: 'Space Grotesk', 'Inter', sans-serif; font-weight: 600; font-size: 22px;
+  letter-spacing: .22em; text-transform: uppercase; color: #f2f4ff;
+}
+.dt-sp-sub { font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #a6adcc; margin-top: 8px; letter-spacing: .08em; }
+.dt-sp-bar { width: 140px; height: 3px; border-radius: 99px; margin: 22px auto 0; background: rgba(255,255,255,.08); overflow: hidden; }
+.dt-sp-bar::after {
+  content: ""; display: block; height: 100%; width: 40%; border-radius: 99px;
+  background: linear-gradient(90deg, #ff6b5e, #ffc24d);
+  animation: dtSpRun 1s ease-in-out infinite;
+}
+@keyframes dtSpRun { 0% { transform: translateX(-100%); } 100% { transform: translateX(350%); } }
+
+/* ---------- theme sáng: không núi, chrome sáng ---------- */
+[data-theme="light"] .dt-aerial, [data-theme="light"] .dt-veil { display: none; }
+[data-theme="light"] .dt-chrome { background: rgba(255,255,255,.82); border-bottom-color: rgba(28,31,51,.08); }
+[data-theme="light"] .dt-brandtxt { color: #1c1f33; }
+[data-theme="light"] .dt-tape { border-color: rgba(28,31,51,.1); background: rgba(255,255,255,.7); }
+[data-theme="light"] .dt-tcell { color: #4b5069; }
+[data-theme="light"] .dt-tcell b { color: #1c1f33; }
+[data-theme="light"] .dt-tcell + .dt-tcell { border-left-color: rgba(28,31,51,.08); }
+[data-theme="light"] .dt-wbtn { color: #4b5069; }
+[data-theme="light"] .dt-wbtn:hover { background: rgba(28,31,51,.06); color: #1c1f33; }

@@ -18,7 +18,7 @@ const fs = require('fs');
   const extraArgs = offline ? ['--proxy-server=http=127.0.0.1:9;https=127.0.0.1:9'] : [];
   const app = await electron.launch({
     executablePath: electronBin,
-    args: [appDir, '--no-sandbox', '--disable-gpu', ...extraArgs],
+    args: [appDir, '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', ...extraArgs],
     env: {
       ...process.env,
       DISPLAY: process.env.DISPLAY || ':99',

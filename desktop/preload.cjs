@@ -49,5 +49,12 @@ contextBridge.exposeInMainWorld('__desktopSave', async (name, arrayBuf) => {
   return ipcRenderer.invoke('desktop-save', name, arrayBuf);
 });
 
+// v6.1: cầu nối cho vỏ desktop (titlebar tự vẽ) — API riêng, không đụng __desktopSave
+contextBridge.exposeInMainWorld('__pdfDesktop', {
+  winControl: async (action) => ipcRenderer.invoke('dt-win', action),
+  isMaximized: async () => ipcRenderer.invoke('dt-maximized'),
+  openMenu: async () => ipcRenderer.invoke('dt-menu', true),
+});
+
 // Bơm hook vào main world của MỌI trang (chạy trước page JS)
 webFrame.executeJavaScript(hookSrc).catch(() => {});
