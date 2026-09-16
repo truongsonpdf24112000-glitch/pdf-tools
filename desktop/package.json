@@ -1,8 +1,8 @@
 {
   "name": "pdf-tools-desktop",
   "productName": "PDF Tools",
-  "version": "6.1.1",
-  "description": "PDF Tools Desktop - 25 cong cu xu ly PDF chay offline tren may tinh",
+  "version": "6.2.0",
+  "description": "PDF Tools Desktop - 26 cong cu xu ly PDF chay offline tren may tinh",
   "main": "main.cjs",
   "author": "truongsonpdf24112000-glitch",
   "license": "MIT",
@@ -31,6 +31,7 @@
       "fonts/**",
       "shell/**",
       "icon_32.png",
+      "engine.py",
       "build/icon.png",
       "build/icon_512.png"
     ],
@@ -54,6 +55,14 @@
       {
         "from": "../sw.js",
         "to": "web/sw.js"
+      },
+      {
+        "from": "../backend/edit_text.py",
+        "to": "edit_text.py"
+      },
+      {
+        "from": "engine.exe",
+        "to": "engine.exe"
       }
     ],
     "win": {

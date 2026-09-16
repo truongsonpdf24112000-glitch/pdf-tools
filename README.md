@@ -55,7 +55,7 @@ Bộ công cụ chỉnh sửa PDF miễn phí, xử lý trực tiếp trên trì
 - ✅ Responsive — dùng được trên mobile
 - ✅ PWA — cài đặt như app trên desktop & mobile
 - ✅ Mã nguồn mở (MIT)
-- ✅ 25 công cụ, chia 4 nhóm rõ ràng
+- ✅ 26 công cụ, chia 4 nhóm rõ ràng
 
 ## Backend (Tùy chọn)
 

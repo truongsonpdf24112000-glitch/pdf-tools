@@ -139,6 +139,10 @@ class PDFEditTool {
           input.multiple = (newMode === 'merge');
           // Re-render UI preserving state
           this.render();
+          // render() vừa tạo MỚI #upload-zone/#file-input — listener cũ chết theo
+          // element cũ. Bind lại (phần #tool-container tự guard 1-lần nên không
+          // nhân đôi). Không có dòng này: đổi mode rồi nạp file = input im lặng.
+          this.setupEvents();
           // If we have a loaded doc for single modes, show results
           if (newMode !== 'merge' && this.pdfDoc) {
             this.renderSingleResults();

@@ -1,7 +1,7 @@
-// js/tools/advanced.js — Công cụ nâng cao (10-in-1): Crop, Watermark, Header/Footer, Grayscale, Flatten, Redact, Compress, Page Num, Lock, Extract Images
+// js/tools/advanced.js — Công cụ nâng cao (12-in-1): Crop, Watermark, Header/Footer, Grayscale, Flatten, Redact, Compress, Page Num, Lock, Extract Images, Sign, Sửa chữ
 import { PDFEngine } from "../utils/pdf-engine.js";
 import { showToast, showLoading, hideLoading, formatFileSize } from "../utils/ui-helpers.js";
-import { getBackendUrl } from "../utils/config.js";
+import { getBackendUrl, getEditTextEndpoint } from "../utils/config.js";
 
 export const MODES = [
   { id: "crop",          label: "Cắt lề",        icon: "✂️", desc: "Cắt lề trang PDF — loại bỏ khoảng trắng thừa" },
@@ -15,6 +15,7 @@ export const MODES = [
   { id: "lock",          label: "Khóa/Mở khóa",  icon: "🔒", desc: "Đặt mật khẩu hoặc mở khóa PDF" },
   { id: "extract-img",   label: "Trích xuất ảnh", icon: "🖼️", desc: "Trích xuất tất cả ảnh từ PDF" },
   { id: "sign",          label: "Ký & Đóng dấu", icon: "✍️", desc: "Ký tên hoặc đóng dấu lên PDF" },
+  { id: "edit-text",     label: "Sửa chữ",      icon: "🅰️", desc: "Thay chữ trong PDF — giữ đúng font, cỡ, màu của bản gốc" },
 ];
 const TOOL_ID = 'advanced';
 const TOOL_LABEL = 'Công cụ nâng cao';
@@ -84,6 +85,13 @@ class PDFAdvancedTool {
     this.isEncrypted = false;
     // extract-img
     // (uses shared state + backendUrl)
+    // edit-text
+    this.etRules = [{ find: "", replace: "" }];
+    this.etPages = "";
+    this.etShrink = true;
+    this.etPreview = null;      // báo cáo từ /edit-text/preview
+    this.etResultBytes = null;
+    this.etEndpoint = undefined; // undefined = chưa kiểm tra | null = không có engine/backend
     // sign
     this.signImage = null;       // Uint8Array of signature image
     this.signPlacements = [];    // [{page, x, y, width, height}]
@@ -98,6 +106,7 @@ class PDFAdvancedTool {
     this.render();
     this.setupEvents();
     if (this.mode === "compress") this.checkBackend();
+    if (this.mode === "edit-text") this._etVisible = true;
   }
 
   // ═══════════════════════════════════════════════════════════════
@@ -143,6 +152,7 @@ class PDFAdvancedTool {
     container.appendChild(results);
 
     this.bindModeButtons();
+    this.bindUploadElements();   // element vừa tạo lại -> phải bind lại (xem hàm)
 
     // If already loaded, re-render results
     if (this.pdfDoc) {
@@ -184,9 +194,13 @@ class PDFAdvancedTool {
   // EVENTS (Upload / Drag & Drop)
   // ═══════════════════════════════════════════════════════════════
 
-  setupEvents() {
+  // Bind các phần tử upload HIỆN CÓ. Phải gọi lại sau MỖI lần render():
+  // render() tạo mới #upload-zone + #file-input, listener cũ chết theo element cũ.
+  // (Bug cũ: vào tool rồi ĐỔI MODE trước khi nạp file -> input mất listener, im lặng.)
+  bindUploadElements() {
     const zone = document.getElementById("upload-zone");
     const input = document.getElementById("file-input");
+    if (!zone || !input) return;
 
     zone.addEventListener("click", () => input.click());
 
@@ -201,6 +215,10 @@ class PDFAdvancedTool {
       zone.classList.remove("drag-over");
       if (e.dataTransfer.files.length > 0) this.handleFile(e.dataTransfer.files[0]);
     });
+  }
+
+  setupEvents() {
+    this.bindUploadElements();
 
     const container = document.getElementById("tool-container");
     // v6.0.8: #tool-container không bị render() tạo lại — bind 1 lần duy nhất.
@@ -324,6 +342,7 @@ class PDFAdvancedTool {
       case "lock":          this.renderLockMode(results);          break;
       case "extract-img":   this.renderExtractImgMode(results);    break;
       case "sign":          this.renderSignMode(results);          break;
+      case "edit-text":     this.renderEditTextMode(results);      break;   // sets _etVisible
     }
   }
 
@@ -333,6 +352,7 @@ class PDFAdvancedTool {
 
   resetFile(opts) {
     if (!this.pdfDoc) return;
+    this._etVisible = false;
 
     PDFEngine.releaseThumbnails(this.pages);
     try { this.pdfjsDoc?.destroy(); } catch { /* noop */ }
@@ -357,6 +377,10 @@ class PDFAdvancedTool {
     this.signImage = null;
     this.signPlacements = [];
     this.signActivePage = 0;
+    this.etRules = [{ find: "", replace: "" }];
+    this.etPages = "";
+    this.etPreview = null;
+    this.etResultBytes = null;
 
     hideLoading();
     const results = document.getElementById("results-area");
@@ -1675,6 +1699,234 @@ class PDFAdvancedTool {
   hexRgb(h) {
     const x = h.replace("#", "");
     return { r: parseInt(x.substring(0,2),16)/255, g: parseInt(x.substring(2,4),16)/255, b: parseInt(x.substring(4,6),16)/255 };
+  }
+
+  // ═══════════════════════════════════════════════════════════════
+  // SỬA CHỮ (edit-text) — thay chữ giữ đúng font/cỡ/màu bản gốc
+  // Cần backend (PyMuPDF): client không redact-theo-glyph được.
+  // ═══════════════════════════════════════════════════════════════
+
+  async checkEditText() {
+    this.etEndpoint = await getEditTextEndpoint();
+    // Vẽ lại CHỈ khi người dùng vẫn ở đúng mode (bản desktop chờ engine ~vài ms)
+    if (this.mode === "edit-text" && this._etVisible) {
+      const results = document.getElementById("results-area");
+      if (results) this.renderEditTextMode(results);
+    }
+  }
+
+  renderEditTextMode(results) {
+    this._etVisible = true;
+    if (this.etEndpoint === undefined) { this.checkEditText(); return; }  // chờ kết quả, sẽ vẽ lại
+    if (!this.etEndpoint) {
+      const desktop = !!(typeof window !== "undefined" && window.__pdfEngine);
+      results.innerHTML =
+        '<div class="card" style="text-align:center;padding:32px;">' +
+          '<div style="font-size:2.4rem;margin-bottom:12px;">🖥️</div>' +
+          '<h2 style="margin-bottom:8px;">' + (desktop ? "Engine desktop chưa sẵn sàng" : "Cần bật backend để dùng tool này") + '</h2>' +
+          '<p style="color:var(--text-muted);font-size:0.85rem;">' + (desktop
+            ? 'Không kết nối được engine sửa chữ cục bộ. Hãy đóng và mở lại ứng dụng.'
+            : 'Sửa chữ đồng nhất font cần engine PyMuPDF. Khởi động: <code>python3 backend/server.py</code>') + '</p>' +
+        '</div>';
+      return;
+    }
+
+    const rules = this.etRules;
+    results.innerHTML =
+      '<div class="card" style="padding:24px;">' +
+        '<div style="display:flex;align-items:center;gap:10px;margin-bottom:6px;">' +
+          '<span style="font-size:1.5rem;">🅰️</span>' +
+          '<div><h2 style="margin:0;">Sửa chữ trong PDF</h2>' +
+          '<p style="margin:0;font-size:0.8rem;color:var(--text-muted);">' +
+          'Chữ mới được dựng lại bằng đúng font, cỡ, màu và đường chân chữ của bản gốc.</p></div>' +
+        '</div>' +
+
+        '<div id="et-rules" style="margin-top:18px;display:flex;flex-direction:column;gap:10px;"></div>' +
+        '<button class="btn btn-secondary btn-xs" id="et-add-rule" style="margin-top:10px;">＋ Thêm cặp từ</button>' +
+
+        '<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:center;margin-top:18px;">' +
+          '<div class="form-group" style="margin:0;min-width:180px;">' +
+            '<label style="display:block;font-size:0.75rem;color:var(--text-muted);margin-bottom:4px;">Phạm vi trang</label>' +
+            '<input type="text" id="et-pages" class="input" placeholder="tất cả — vd: 1-3, 5" ' +
+            'value="' + this.escAttr(this.etPages) + '" style="width:100%;">' +
+          '</div>' +
+          '<label style="display:flex;align-items:center;gap:6px;font-size:0.8rem;cursor:pointer;">' +
+            '<input type="checkbox" id="et-shrink" ' + (this.etShrink ? 'checked' : '') + '> ' +
+            'Tự thu nhỏ nếu chữ mới dài hơn chỗ trống</label>' +
+        '</div>' +
+
+        '<div style="display:flex;gap:10px;margin-top:20px;flex-wrap:wrap;">' +
+          '<button class="btn btn-accent" id="et-preview" style="flex:1;min-width:160px;padding:12px;">' +
+            '🔍 Xem trước (đếm chỗ khớp)</button>' +
+          '<button class="btn btn-primary" id="et-apply" style="flex:1;min-width:160px;padding:12px;">' +
+            (this.etResultBytes ? '⬇️ Tải PDF đã sửa' : '✏️ Sửa PDF') + '</button>' +
+        '</div>' +
+        '<p style="font-size:0.72rem;color:var(--text-muted);margin-top:12px;">' +
+          '⚠️ PDF không tự dồn chữ: thay chữ dài hơn sẽ chiếm chỗ chữ kế bên. ' +
+          'Chỉ dùng cho tài liệu của bạn — sửa tài liệu đã phát hành của bên khác là giả mạo giấy tờ.' +
+        '</p>' +
+        '<div id="et-report" style="margin-top:16px;"></div>' +
+      '</div>';
+
+    this._etRenderRuleRows();
+    this._etRenderReport();
+
+    document.getElementById("et-add-rule").addEventListener("click", () => {
+      this.etRules.push({ find: "", replace: "" });
+      this._etRenderRuleRows();
+    });
+    document.getElementById("et-pages").addEventListener("input", (e) => {
+      this.etPages = e.target.value;
+    });
+    document.getElementById("et-shrink").addEventListener("change", (e) => {
+      this.etShrink = e.target.checked;
+    });
+    document.getElementById("et-preview").addEventListener("click", () => this.etRun(false));
+    document.getElementById("et-apply").addEventListener("click", () => this.etRun(true));
+  }
+
+  _etRenderRuleRows() {
+    const box = document.getElementById("et-rules");
+    if (!box) return;
+    box.innerHTML = this.etRules.map((r, i) =>
+      '<div style="display:flex;gap:8px;align-items:center;" data-idx="' + i + '">' +
+        '<input class="input et-find" placeholder="Chữ cần tìm" value="' + this.escAttr(r.find) + '" ' +
+          'style="flex:1;min-width:0;">' +
+        '<span style="color:var(--text-muted);">→</span>' +
+        '<input class="input et-replace" placeholder="Thay bằng" value="' + this.escAttr(r.replace) + '" ' +
+          'style="flex:1;min-width:0;">' +
+        '<button class="btn btn-secondary btn-xs et-del" title="Xóa dòng này" ' +
+          (this.etRules.length === 1 ? 'disabled' : '') + '>✕</button>' +
+      '</div>').join("");
+
+    box.querySelectorAll("[data-idx]").forEach(row => {
+      const i = Number(row.dataset.idx);
+      row.querySelector(".et-find").addEventListener("input", e => { this.etRules[i].find = e.target.value; });
+      row.querySelector(".et-replace").addEventListener("input", e => { this.etRules[i].replace = e.target.value; });
+      row.querySelector(".et-del").addEventListener("click", () => {
+        this.etRules.splice(i, 1);
+        if (!this.etRules.length) this.etRules.push({ find: "", replace: "" });
+        this.etPreview = null;
+        this._etRenderRuleRows(); this._etRenderReport();
+      });
+    });
+  }
+
+  _etCollect() {
+    const rules = this.etRules
+      .map(r => ({ find: r.find.trim(), replace: r.replace.trim() }))
+      .filter(r => r.find && r.replace);
+    if (!rules.length) { showToast("Nhập chữ cần tìm và chữ thay thế trước đã.", "error"); return null; }
+    const bad = rules.find(r => r.find.length > 300 || r.replace.length > 2000);
+    if (bad) { showToast("Chữ quá dài — hãy sửa từng đoạn ngắn.", "error"); return null; }
+    return rules;
+  }
+
+  async etRun(apply) {
+    const ep = this.etEndpoint || await getEditTextEndpoint();
+    if (!ep) { showToast("Engine/backend chưa sẵn sàng.", "error"); return; }
+    const rules = this._etCollect();
+    if (!rules) return;
+
+    const btn = document.getElementById(apply ? "et-apply" : "et-preview");
+    const other = document.getElementById(apply ? "et-preview" : "et-apply");
+    const original = btn.textContent;
+    btn.disabled = true; if (other) other.disabled = true;
+    btn.textContent = apply ? "⏳ Đang sửa..." : "⏳ Đang dò...";
+    showLoading(document.getElementById("results-area"));
+    const lt = document.querySelector(".loading-text");
+    if (lt) lt.textContent = apply ? "Đang sửa chữ trong PDF..." : "Đang tìm chữ trong PDF...";
+
+    const fd = new FormData();
+    fd.append("file", new Blob([this.bytes], { type: "application/pdf" }), this.fileName || "doc.pdf");
+    fd.append("rules", JSON.stringify(rules));
+    if (this.etPages.trim()) fd.append("pages", this.etPages.trim());
+    fd.append("shrink", this.etShrink ? "1" : "0");
+
+    try {
+      const headers = ep.token ? { "X-PDFTools-Token": ep.token } : {};
+      const resp = await fetch(`${ep.url}/edit-text${apply ? "" : "/preview"}`,
+                               { method: "POST", body: fd, headers });
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        throw new Error(data.error || ("Lỗi " + resp.status));
+      }
+
+      if (apply) {
+        // KHÔNG được gọi resp.json() trước đó — body chỉ đọc được 1 lần
+        const blob = await resp.blob();
+        this.etResultBytes = new Uint8Array(await blob.arrayBuffer());
+        PDFEngine.download(this.etResultBytes, (this.fileName || "doc").replace(/\.pdf$/i, "") + "_da_sua.pdf");
+        showToast("Đã sửa " + rules.length + " quy tắc — file đang tải về.", "success");
+      } else {
+        this.etPreview = await resp.json();
+        this.etResultBytes = null;
+        const n = this.etPreview.total_hits ?? 0;
+        showToast(n ? `Tìm thấy ${n} chỗ khớp. Kiểm tra báo cáo rồi bấm Sửa PDF.`
+                    : "Không tìm thấy chữ nào khớp trong file.", n ? "success" : "error");
+      }
+      this._etRenderReport();
+      const ab = document.getElementById("et-apply");
+      if (ab && this.etResultBytes) ab.textContent = "⬇️ Tải PDF đã sửa";
+    } catch (err) {
+      console.error("edit-text error:", err);
+      showToast("Không sửa được: " + err.message, "error");
+    } finally {
+      hideLoading();
+      btn.disabled = false; if (other) other.disabled = false;
+      const pb = document.getElementById("et-preview");
+      if (pb) pb.textContent = "🔍 Xem trước (đếm chỗ khớp)";
+      const ab = document.getElementById("et-apply");
+      if (ab) ab.textContent = this.etResultBytes ? "⬇️ Tải PDF đã sửa" : "✏️ Sửa PDF";
+      if (apply && btn === ab && !this.etResultBytes) btn.textContent = original;
+    }
+  }
+
+  _etRenderReport() {
+    const box = document.getElementById("et-report");
+    if (!box) return;
+    const rep = this.etPreview;
+    if (!rep) { box.innerHTML = ""; return; }
+
+    const rows = [];
+    (rep.rules || []).forEach(r => {
+      const hits = r.hits || [];
+      const head = '<div style="font-size:0.8rem;margin-top:10px;color:var(--text-muted);">' +
+        '“' + this.escAttr(r.find) + '” → “' + this.escAttr(r.replace) + '”: ' +
+        '<strong style="color:' + (hits.length ? 'var(--success)' : 'var(--warning)') + '">' +
+        (hits.length ? hits.length + " chỗ khớp" : "KHÔNG tìm thấy") + "</strong></div>";
+      rows.push(head);
+      hits.forEach(h => {
+        const issues = [];
+        if (h.warning) issues.push(h.warning);
+        if (h.metric_drift && Math.abs(h.metric_drift - 1) > 0.02)
+          issues.push("font lệch số đo " + Math.round((h.metric_drift - 1) * 100) + "%");
+        if (h.missing_glyphs && h.missing_glyphs.length)
+          issues.push("font thiếu ký tự: " + h.missing_glyphs.join(" "));
+        const ok = !issues.length;
+        rows.push(
+          '<div style="display:flex;gap:8px;align-items:flex-start;font-size:0.75rem;padding:6px 10px;' +
+          'margin-top:4px;border-radius:8px;background:var(--bg-card-solid);border:1px solid ' +
+          (ok ? 'var(--border)' : 'var(--warning)') + ';">' +
+            '<span>' + (ok ? '✅' : '⚠️') + '</span>' +
+            '<div style="flex:1;">' +
+              '<div>Trang <strong>' + h.page + '</strong> · ' + this.escAttr(h.font || "?") +
+              ' · cỡ ' + h.size + 'pt · RGB ' + (h.color || []).map(c => Math.round(c * 255)).join(',') + '</div>' +
+              (issues.length ? '<div style="color:var(--warning);">' + this.escAttr(issues.join(" · ")) + '</div>' : '') +
+            '</div>' +
+          '</div>');
+      });
+    });
+
+    const warns = (rep.warnings || []).map(w =>
+      '<div style="font-size:0.72rem;color:var(--warning);margin-top:6px;">⚠️ ' + this.escAttr(w) + '</div>').join("");
+
+    box.innerHTML =
+      '<div style="border-top:1px solid var(--border);padding-top:8px;">' +
+        '<div style="font-size:0.78rem;font-weight:600;">Kết quả dò tìm</div>' +
+        (rows.join("") || '<div style="font-size:0.75rem;color:var(--text-muted);">Chưa dò.</div>') +
+        warns +
+      '</div>';
   }
 
   esc(s) {

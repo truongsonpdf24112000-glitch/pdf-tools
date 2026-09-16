@@ -22,6 +22,24 @@ jobs:
         with:
           node-version: 22
 
+      # v6.2: engine "Sửa chữ" (PyMuPDF) — dựng thành engine.exe để app chạy offline
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build PyMuPDF engine (engine.exe)
+        run: |
+          python -m pip install --upgrade pip
+          pip install "PyMuPDF>=1.24" pyinstaller
+          # KHÔNG dùng --noconsole: bootloader GUI-subsystem làm mất stdout pipe
+          # -> handshake ENGINE_READY không tới Electron. engine.py tự ẩn cửa sổ
+          # console bằng Win32 ShowWindow khi chạy frozen.
+          pyinstaller --onefile --name engine --distpath . `
+            --add-data "../backend/edit_text.py;." `
+            --hidden-import edit_text engine.py
+          if (-not (Test-Path engine.exe)) { Write-Error "engine.exe không được tạo"; exit 1 }
+        shell: pwsh
+
       - name: Cache electron download
         uses: actions/cache@v4
         with:

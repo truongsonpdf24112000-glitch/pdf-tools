@@ -120,13 +120,124 @@ const SHELL_HEAD = [
   '<script src="app://desktop-shell/shell.js"></script>',
 ].join('\n');
 
+// ---- v6.2: engine sửa chữ (PyMuPDF) chạy local, offline 100% -------------
+// Electron spawn tiến trình python/engine.exe -> nó in "ENGINE_READY <port>"
+// rồi serve HTTP chỉ trên 127.0.0.1, kèm token chống app khác trên máy gọi vào.
+let engineProc = null;
+let engineInfo = null;        // { url, token } — bơm vào trang qua injectShell
+
+function startEngine() {
+  return new Promise((resolve) => {
+    const { spawn } = require('child_process');
+    const crypto = require('crypto');
+    const token = crypto.randomBytes(16).toString('hex');
+
+    let cmd, args;
+    if (process.env.PDFTOOLS_ENGINE_CMD) {              // dev / test: trỏ thẳng venv python
+      [cmd, ...args] = process.env.PDFTOOLS_ENGINE_CMD.split(' ');
+    } else if (app.isPackaged) {                        // bản build: engine.exe ở resources
+      cmd = path.join(process.resourcesPath,
+        process.platform === 'win32' ? 'engine.exe' : 'engine');
+      args = [];
+    } else {                                            // dev không đặt env: python3 hệ thống
+      cmd = 'python3';
+      args = [path.join(__dirname, 'engine.py')];
+    }
+    args = args.concat(['--port', '0']);
+
+    try {
+      engineProc = spawn(cmd, args, {
+        env: { ...process.env, PDFTOOLS_ENGINE_TOKEN: token },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (e) {
+      console.error('ENGINE-SPAWN-FAIL', e);
+      return resolve(false);
+    }
+
+    let settled = false;
+    const done = (ok) => { if (!settled) { settled = true; resolve(ok); } };
+    const timer = setTimeout(() => {              // engine không lên -> app vẫn chạy
+      console.error('ENGINE: không sẵn sàng sau 10s (tool Sửa chữ sẽ báo lỗi rõ)');
+      done(false);
+    }, 10000);
+
+    engineProc.stdout.on('data', (buf) => {
+      const line = buf.toString();
+      const m = line.match(/ENGINE_READY\s+(\d+)/);
+      if (m) {
+        clearTimeout(timer);
+        engineInfo = { url: `http://127.0.0.1:${m[1]}`, token };
+        console.log('ENGINE_READY port=' + m[1]);
+        done(true);
+      }
+    });
+    engineProc.stderr.on('data', (b) => console.error('ENGINE-ERR:', b.toString().slice(0, 300)));
+    engineProc.on('exit', (code) => {
+      clearTimeout(timer);            // không báo "không sẵn sàng sau 10s" khi đã exit sớm
+      engineInfo = null; engineProc = null;
+      console.log('ENGINE exit code=' + code);
+      done(false);
+    });
+  });
+}
+
+function stopEngine() {
+  try { if (engineProc) engineProc.kill(); } catch { /* noop */ }
+  engineProc = null;
+}
+
+function engineTag() {
+  // Renderer KHÔNG thấy URL/token thật: mọi request đi qua app://engine/* và
+  // main process thêm token + forward sang 127.0.0.1. Trang app://web là secure
+  // context nên fetch thẳng http://127.0.0.1 sẽ bị Chromium chặn (mixed content).
+  const ok = !!engineInfo;
+  return '<script>window.__pdfEngine=' + (ok ? JSON.stringify({ url: 'app://engine', desktop: true }) : 'null') + ';</script>';
+}
+
 function injectShell(html) {
-  if (/<\/head>/i.test(html)) return html.replace(/<\/head>/i, SHELL_HEAD + '\n</head>');
-  return SHELL_HEAD + '\n' + html;
+  const inject = SHELL_HEAD + '\n' + engineTag();
+  if (/<\/head>/i.test(html)) return html.replace(/<\/head>/i, inject + '\n</head>');
+  return inject + '\n' + html;
 }
 
 function serve() {
   protocol.handle('app', async (request) => {
+    // --- app://engine/* -> forward tới engine PyMuPDF cục bộ (chỉ 127.0.0.1) ---
+    let ehost = '';
+    try { ehost = new URL(request.url).hostname.toLowerCase(); } catch {}
+    if (ehost === 'engine') {
+      if (!engineInfo) return new Response(JSON.stringify({ error: 'Engine đang khởi động, thử lại sau giây nữa.' }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } });
+      try {
+        const target = engineInfo.url + request.url.replace(/^app:\/\/engine/, '') || '/health';
+        const init = { method: request.method, headers: { 'X-PDFTools-Token': engineInfo.token } };
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          // KHÔNG pipe request.body: stream của protocol handler chỉ đọc 1 lần,
+          // fetch() throw giữa chừng -> 502. Đệm thành ArrayBuffer rồi gửi (≤50MB).
+          const ab = await request.arrayBuffer();
+          init.body = Buffer.from(ab);
+          const ct = request.headers.get('Content-Type');
+          if (ct) init.headers['Content-Type'] = ct;
+        }
+        const upstream = await fetch(target, init);
+        const buf = Buffer.from(await upstream.arrayBuffer());
+        return new Response(buf, {
+          status: upstream.status,
+          headers: {
+            'Content-Type': upstream.headers.get('Content-Type') || 'application/octet-stream',
+            'Content-Disposition': upstream.headers.get('Content-Disposition') || '',
+            'Access-Control-Allow-Origin': '*',
+          },
+        });
+      } catch (e) {
+        console.error('ENGINE-PROXY-FAIL', e && e.message);
+        return new Response(JSON.stringify({ error: 'Không kết nối được engine sửa chữ.' }),
+          { status: 502, headers: { 'Content-Type': 'application/json' } });
+      }
+    }
+
     const r = resolveLocal(request.url);
     if (!r || r.block) {
       return new Response('', { status: 404 });
@@ -196,8 +307,8 @@ function buildMenu(win) {
           label: 'Giới thiệu PDF Tools',
           click: () => dialog.showMessageBox(win, {
             type: 'info', title: 'PDF Tools Desktop', buttons: ['OK'],
-            message: 'PDF Tools — 25 công cụ xử lý PDF offline',
-            detail: 'File của bạn không bao giờ rời khỏi máy.\nMIT License · v6.1',
+            message: 'PDF Tools — 26 công cụ xử lý PDF offline',
+            detail: 'File của bạn không bao giờ rời khỏi máy.\nMIT License · v6.2',
           }),
         },
       ],
@@ -243,8 +354,9 @@ function createWindow() {
   return win;
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   serve();
+  await startEngine();       // engine sửa chữ: fail thì app vẫn chạy, tool tự báo rõ
 
   const ses = session.defaultSession;
 
@@ -337,5 +449,6 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
+  stopEngine();
   if (process.platform !== 'darwin') app.quit();
 });

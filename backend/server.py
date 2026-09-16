@@ -10,6 +10,7 @@ SECURITY: v5.1.0 — đã fix toàn bộ lỗ hổng pentest 2026-06-15
 import os
 import io
 import re
+import json
 import uuid
 import time
 import shutil
@@ -864,6 +865,62 @@ def repair_pdf():
     finally:
         if tmp_path and os.path.exists(tmp_path):
             os.unlink(tmp_path)
+
+# ============================================================
+# SỬA CHỮ PDF (giữ đúng font/cỡ/màu gốc) — PyMuPDF
+# ============================================================
+@app.route('/edit-text/preview', methods=['POST'])
+@app.route('/edit-text', methods=['POST'])
+@rate_limit(max_requests=20, window=60)
+def edit_text():
+    """Thay chữ trong PDF, tái tạo đúng font/size/màu/baseline của bản gốc.
+
+    /edit-text        -> trả file PDF đã sửa
+    /edit-text/preview-> chỉ trả JSON báo cáo (đếm chỗ khớp + tình trạng font)
+    """
+    preview = request.path.endswith('/preview')
+    if csrf_err := check_csrf(): return csrf_err
+
+    if 'file' not in request.files:
+        return jsonify({'error': 'Vui lòng chọn file PDF'}), 400
+    file = request.files['file']
+    is_valid, err_msg = validate_uploaded_file(file, allowed_exts={'.pdf'})
+    if not is_valid:
+        return jsonify({'error': err_msg}), 400
+
+    data = file.read()
+    if not data.startswith(b'%PDF'):
+        return jsonify({'error': 'File này không phải PDF thật (có thể là Word đổi đuôi). '
+                                 'Nếu nguồn là Word, hãy sửa trong Word rồi xuất PDF.'}), 400
+
+    try:
+        rules = json.loads(request.form.get('rules', '[]'))
+    except (ValueError, TypeError):
+        return jsonify({'error': 'Danh sách từ tìm/thay không hợp lệ'}), 400
+
+    pages = (request.form.get('pages') or '').strip() or None
+    shrink = request.form.get('shrink', '1') != '0'
+
+    try:
+        from edit_text import edit_pdf_bytes
+        res = edit_pdf_bytes(data, rules, pages=pages, shrink=shrink, dry_run=preview)
+    except ValueError as ve:                       # lỗi input do người dùng gây ra
+        return jsonify({'error': str(ve)}), 400
+    except Exception as e:
+        return safe_error(e, 'Không sửa được file PDF này')
+
+    report = res.report
+    if 'error' in report:
+        return jsonify({'error': report['error']}), 400
+    if preview:
+        return jsonify(report)
+    if not report.get('changes') or res.pdf is None:
+        return jsonify({**report, 'error':
+                        'Không tìm thấy chữ cần sửa trong file (kiểm tra hoa/thường và dấu cách).'}), 400
+
+    name = (file.filename or 'document.pdf').rsplit('.', 1)[0]
+    return send_file(io.BytesIO(res.pdf), mimetype='application/pdf',
+                     as_attachment=True, download_name=f'{name}_da_sua.pdf')
 
 # ============================================================
 # ERROR HANDLERS — Flask-level

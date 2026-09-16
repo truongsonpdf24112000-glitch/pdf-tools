@@ -60,7 +60,7 @@ function renderSidebar(activeId) {
     </div>
     <nav class="tool-nav">${nav}</nav>
     <div class="sidebar-footer">
-      <span style="font-size:0.7rem;color:var(--text-muted);">v6.1 · 25 tools</span>
+      <span style="font-size:0.7rem;color:var(--text-muted);">v6.2 · 26 tools</span>
       <button class="theme-toggle" id="theme-toggle" title="Đổi giao diện">🌙</button>
     </div>`;
 
@@ -113,7 +113,7 @@ function setupMobile() {
   o.addEventListener('click', () => { document.getElementById('sidebar').classList.remove('open'); o.classList.remove('open'); });
 }
 
-// ═══════════════ Catalog 25 tool (lấy từ MODES của từng module) ═══════════════
+// ═══════════════ Catalog 26 tool (lấy từ MODES của từng module) ═══════════════
 const TOOL_CATALOG = [];
 let catalogLoaded = false;
 
@@ -181,10 +181,10 @@ async function showHome() {
   container.innerHTML = `
     <div class="home-hero">
       <h1 class="hero-title">Chỉnh Sửa PDF</h1>
-      <p class="hero-sub">25 công cụ — miễn phí, không cần cài đặt, không cần upload</p>
+      <p class="hero-sub">26 công cụ — miễn phí, không cần cài đặt, không cần upload</p>
       <p class="hero-desc">Xử lý <strong>100% trên máy bạn</strong>. File của bạn <strong>không bao giờ rời khỏi máy</strong>.</p>
       <div class="hero-stats">
-        <div class="hero-stat"><strong>25</strong><span>công cụ</span></div>
+        <div class="hero-stat"><strong>26</strong><span>công cụ</span></div>
         <div class="hero-stat"><strong>0đ</strong><span>miễn phí</span></div>
         <div class="hero-stat"><strong>100%</strong><span>bảo mật</span></div>
         <div class="hero-stat"><strong>${stats.opens || '0'}</strong><span>file đã mở</span></div>
@@ -202,7 +202,7 @@ async function showHome() {
 
     <section class="home-section">
       <div class="home-section-head">
-        <h2>🧰 Đủ 25 công cụ</h2>
+        <h2>🧰 Đủ 26 công cụ</h2>
         <input type="search" id="home-tool-search" class="home-search" placeholder="🔍 Tìm công cụ… (vd: watermark, nén, tách)" autocomplete="off">
       </div>
       <div class="home-tool-grid" id="home-tool-grid">${renderToolGrid(catalog)}</div>
