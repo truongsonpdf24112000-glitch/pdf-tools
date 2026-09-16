@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -99,6 +100,7 @@ class Hit:
     font: str
     room: float = 0.0
     warning: str = ""
+    fragments: list = field(default_factory=list)   # mỗi phần = 1 dòng khớp
 
 
 @dataclass
@@ -109,60 +111,211 @@ class EditResult:
 
 # ---------------------------------------------------------------- dò chữ
 
-def _chars_x1(page, rect, spans) -> float:
-    """Chỗ trống từ đầu chữ cũ tới GLYPH kế tiếp cùng dòng.
+def _norm_char(c: str) -> str:
+    """NFKD + casefold một ký tự: 'ễ'→'e'+mũ+nặng, 'ﬁ'→'fi', NBSP→' '.
 
-    Phải đo theo glyph, KHÔNG theo bbox span: span có thể dài nguyên dòng,
-    thu nhỏ chữ theo bbox span thì chữ mới đè lên chữ phía sau.
+    Bắt buộc dùng NFKD cho CẢ HAI PHÍA (file lẫn chữ đi tìm): PDF tiếng Việt
+    từ Word/keyboad thường lưu dấu là ký tự tổ hợp rời, còn ô tìm kiếm của
+    người dùng là NFC — so trực tiếp thì vĩnh viễn không khớp.
     """
-    y0, y1 = rect.y0 - 1, rect.y1 + 1
-    nxt = page.rect.x1 - 20.0
-    for span in spans:
-        for ch in span.get("chars", []):
-            if ch["bbox"][1] < y1 and ch["bbox"][3] > y0 and ch["bbox"][0] >= rect.x1 - 0.5:
-                nxt = min(nxt, ch["bbox"][0])
-    return max(0.0, nxt - rect.x0)
+    return unicodedata.normalize("NFKD", c).casefold()
 
 
-def _overlaps(span, rect) -> bool:
-    b = fitz.Rect(span["bbox"])
-    if b.y1 < rect.y0 + 1 or b.y0 > rect.y1 - 1:
-        return False
-    return min(b.x1, rect.x1) - max(b.x0, rect.x0) > 0.5
+class _CharMap:
+    """Toàn bộ glyph của trang, chỉ số hóa theo (dòng-block, vị trí).
+
+    lines: list[list[char]] — char = {c, x0,y0,x1,y1, ox, oy, font, size,
+           color, flags}; blocks phân tách bằng ký tự \x00 trong chuỗi chuẩn
+           để cụm từ KHÔNG khớp xuyên ô bảng / xuyên cột.
+    """
+
+    def __init__(self, page: fitz.Page):
+        self.lines: list[list[dict]] = []
+        self.hay: list[str] = []          # ký tự chuẩn hóa (1 glyph -> 0..3 ký tự)
+        self.hay_src: list[tuple] = []    # (li, ci) hoặc None = ngăn cách dòng
+        self.hay_sq: list[str] = []       # bản bỏ mọi khoảng trắng
+        self.hay_sq_src: list[tuple] = []
+        self._build(page)
+
+    def _emit(self, raw: str, li: int, ci: int):
+        for nch in _norm_char(raw):
+            if nch.isspace():
+                self.hay.append(" "); self.hay_src.append((li, ci))
+            elif nch == "\x00":
+                continue
+            else:
+                self.hay.append(nch); self.hay_src.append((li, ci))
+                if not nch.isspace():
+                    self.hay_sq.append(nch); self.hay_sq_src.append((li, ci))
+
+    def _build(self, page: fitz.Page):
+        prev_block = None
+        for block in page.get_text("rawdict")["blocks"]:
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                if prev_block is not None and block["number"] != prev_block:
+                    self.hay.append("\x00"); self.hay_src.append(None)
+                    self.hay_sq.append("\x00"); self.hay_sq_src.append(None)
+                prev_block = block["number"]
+                chars = []
+                for span in line.get("spans", []):
+                    for ch in span.get("chars", []):
+                        b = ch["bbox"]
+                        chars.append({"c": ch["c"], "x0": b[0], "y0": b[1],
+                                      "x1": b[2], "y1": b[3],
+                                      "ox": ch["origin"][0], "oy": ch["origin"][1],
+                                      "font": span["font"], "size": round(span["size"], 3),
+                                      "color": _int_to_rgb(span["color"]),
+                                      "flags": span.get("flags", 0)})
+                if not chars:
+                    continue
+                li = len(self.lines)
+                self.lines.append(chars)
+                # gạch nối mềm / hyphen cuối dòng: 'phát triển-\nthương mại' bắc cầu
+                k = len(chars) - 1
+                while k >= 0 and chars[k]["c"].isspace():
+                    k -= 1
+                hyphen = k >= 0 and chars[k]["c"] in ("-", "\u2010", "\u00ad")
+                for ci, ch in enumerate(chars):
+                    if ch["c"] == "\u00ad":
+                        continue
+                    if hyphen and ci == k:
+                        continue
+                    self._emit(ch["c"], li, ci)
+                if not hyphen:
+                    self.hay.append(" "); self.hay_src.append(None)
+                    # (dấu cách nối dòng KHÔNG vào bản squish)
+
+    def _ranges(self, needle_norm: str, hay: str, src: list):
+        out, start = [], 0
+        while True:
+            i = hay.find(needle_norm, start)
+            if i < 0:
+                return out
+            out.append(src[i:i + len(needle_norm)])
+            start = i + 1
+
+    def matches(self, needle: str) -> list[dict]:
+        """Mọi vị trí khớp: [{'groups': [(li,[ci...]),...], 'squish': bool}]."""
+        nn = "".join(_norm_char(c) for c in needle)
+        nn = re.sub(r"\s+", " ", nn).strip()
+        if not nn:
+            return []
+        hits = self._ranges(nn, "".join(self.hay), self.hay_src)
+        exact = [self._group(r) for r in hits if any(x is not None for x in r)]
+        # fallback: bỏ mọi khoảng trắng — cứu ca kerning tách mảnh 'C ộ n g'
+        nsq = nn.replace(" ", "")
+        if nsq:
+            seen = {(li, ci) for h in exact for li, cis in h["groups"] for ci in cis[:1]}
+            for r in self._ranges(nsq, "".join(self.hay_sq), self.hay_sq_src):
+                g = self._group(r)
+                key = {(li, cis[0]) for li, cis in g["groups"]}
+                if key and not (key & seen):
+                    g["squish"] = True
+                    exact.append(g)
+                    seen |= key
+        return exact
+
+    def _group(self, src_range: list) -> dict:
+        groups: dict[int, list] = {}
+        order: list[int] = []
+        for src in src_range:
+            if src is None:
+                continue
+            li, ci = src
+            if li not in groups:
+                groups[li] = []; order.append(li)
+            if not groups[li] or groups[li][-1] != ci:
+                groups[li].append(ci)
+        # chỉ nhận chuỗi dòng LIỀN KỀ nhau (vắt dòng thật) — không nhảy qua
+        # ô bảng/khoảng trắng lớn giữa các block xa nhau
+        clean: list[int] = []
+        for li in order:
+            if not clean or li == clean[-1] + 1:
+                clean.append(li)
+            else:
+                clean = [li]
+        return {"groups": [(li, groups[li]) for li in order if li in clean],
+                "squish": False}
+
+    def fragments(self, m: dict) -> list[dict]:
+        """[(rect, baseline, style)] — mỗi fragment một dòng của cụm khớp."""
+        frs = []
+        for li, cis in m["groups"]:
+            line = self.lines[li]
+            chs = [line[ci] for ci in cis if 0 <= ci < len(line)]
+            if not chs:
+                continue
+            rect = fitz.Rect(min(c["x0"] for c in chs), min(c["y0"] for c in chs),
+                             max(c["x1"] for c in chs), max(c["y1"] for c in chs))
+            frs.append({"rect": rect, "baseline": (chs[0]["ox"], chs[0]["oy"]),
+                        "font": chs[0]["font"], "size": chs[0]["size"],
+                        "color": chs[0]["color"], "flags": chs[0]["flags"],
+                        "line": li, "text": "".join(c["c"] for c in chs)})
+        return frs
+
+    def room_after(self, frag: dict, m: dict) -> float:
+        li = frag["line"]
+        deleted = set(m["groups"][0][1]) if m["groups"] else set()
+        nxt = None
+        y0, y1 = frag["rect"].y0 - 1, frag["rect"].y1 + 1
+        for ci, ch in enumerate(self.lines[li]):
+            if ci in deleted:
+                continue
+            if ch["y0"] < y1 and ch["y1"] > y0 and ch["x0"] >= frag["rect"].x1 - 0.5:
+                nxt = ch["x0"] if nxt is None else min(nxt, ch["x0"])
+                break
+        page_w = max((c["x1"] for ln in self.lines for c in ln), default=600) + 60
+        return max(0.0, (nxt if nxt is not None else page_w) - frag["rect"].x0)
 
 
-def find_hits(page: fitz.Page, needle: str) -> list[Hit]:
-    spans = []
-    for block in page.get_text("rawdict")["blocks"]:
-        if block.get("type") != 0:
-            continue
-        for line in block.get("lines", []):
-            for span in line.get("spans", []):
-                span["text"] = "".join(c["c"] for c in span.get("chars", []))
-                spans.append(span)
+def find_hits(page: fitz.Page, needle: str, cmap: "_CharMap | None" = None) -> list[Hit]:
+    """Tìm chữ BẤT KÈP vị trí: ghép glyph thô -> NFKD -> map ngược về rect từng dòng.
 
+    search_for() thuần chết ở 3 ca tiếng Việt thật: (1) file lưu dấu NFD còn
+    người dùng gõ NFC; (2) cụm từ bị word-wrap sang 2 dòng; (3) kerning tách
+    mảnh ký tự. Bộ này tự ghép lại từ rawdict nên bắt được cả ba.
+    """
+    cmap = cmap or _CharMap(page)
     hits = []
-    for rect in page.search_for(needle):
-        if rect.width < 1.0 or rect.height < 1.0:
-            # PDF export từ Google Sheets/Slides nhét text trong XObject có ma trận
-            # co cực nhỏ (Tf 0.016 + cm 232257) -> rect suy biến, redaction vô hiệu.
-            hits.append(Hit(page.number, rect, (rect.x0, rect.y1), needle, 0.0,
+    for m in cmap.matches(needle):
+        frs = cmap.fragments(m)
+        if not frs:
+            continue
+        f0 = frs[0]
+        if f0["rect"].width < 1.0 or f0["rect"].height < 1.0:
+            hits.append(Hit(page.number, f0["rect"], f0["baseline"], needle, 0.0,
                             (0, 0, 0), "?", warning="rect suy biến — PDF có ma trận text "
                             "bất thường (thường do export từ Sheets/Slides)."))
             continue
-        cand = [s for s in spans if _overlaps(s, rect)]
-        if not cand:
+        h = Hit(page.number, f0["rect"], f0["baseline"], needle, f0["size"],
+                f0["color"], f0["font"], room=cmap.room_after(f0, m),
+                fragments=frs)
+        if len(frs) > 1:
+            h.warning = f"cụm từ nằm trên {len(frs)} dòng"
+        styles = {(f["font"], f["size"], f["color"]) for f in frs}
+        if len(styles) > 1:
+            h.warning = (h.warning + "; " if h.warning else "") + \
+                "các dòng khác font/cỡ — chữ mới dùng style dòng đầu"
+        if m.get("squish"):
+            h.warning = (h.warning + "; " if h.warning else "") + \
+                "khớp khi bỏ khoảng trắng (chữ bị tách mảnh trong file)"
+        hits.append(h)
+    if hits:
+        return hits
+
+    # Fallback cuối: search_for() — cho file ToUnicode hỏng (glyph không đọc ra ký tự)
+    for rect in page.search_for(needle):
+        if rect.width < 1.0 or rect.height < 1.0:
             hits.append(Hit(page.number, rect, (rect.x0, rect.y1), needle, 0.0,
-                            (0, 0, 0), "?", warning="không đọc được style chữ này"))
+                            (0, 0, 0), "?", warning="rect suy biến — PDF có ma trận "
+                            "text bất thường (thường do export từ Sheets/Slides)."))
             continue
-        span = max(cand, key=lambda s: min(fitz.Rect(s["bbox"]).x1, rect.x1)
-                   - max(fitz.Rect(s["bbox"]).x0, rect.x0))
-        hit = Hit(page.number, rect, (rect.x0, span["origin"][1]), needle,
-                  round(span["size"], 3), _int_to_rgb(span["color"]), span["font"],
-                  room=_chars_x1(page, rect, cand))
-        if len(cand) > 1:
-            hit.warning = "chữ vắt qua nhiều span (kiểu chữ có thể đổi giữa chừng)"
-        hits.append(hit)
+        hits.append(Hit(page.number, rect, (rect.x0, rect.y1 - rect.height * 0.2),
+                        needle, 0.0, (0, 0, 0), "?",
+                        warning="không đọc được style chữ này (ToUnicode lỗi?) — "
+                        "đã dùng search_for, cần kiểm tra kết quả"))
     return hits
 
 
@@ -254,12 +407,18 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
     fonts: dict[str, dict] = {}
     out = EditResult(report=report)
 
-    for rule in rules:
+    for ridx, rule in enumerate(rules):
         find, repl = rule["find"], str(rule.get("replace", ""))
         rr = {"find": find, "replace": repl, "hits": [], "fonts": {}}
         for pno in wanted:
             page = doc[pno]
-            hits = find_hits(page, find)
+            # cache theo (doc, trang, rule): rule mới PHẢI dựng cmap mới vì
+            # _redact_and_write của rule trước đã đổi trang (cmap cũ = stale).
+            if getattr(edit_pdf_bytes, "_cmap_key", None) != (id(doc), pno, ridx):
+                edit_pdf_bytes._cmap_key = (id(doc), pno, ridx)
+                edit_pdf_bytes._cmap = _CharMap(page)
+            hits = find_hits(page, find, cmap=edit_pdf_bytes._cmap)
+            edit_pdf_bytes._cmap_key = None   # rule này có thể sửa trang -> cmap cũ mất giá trị
             good = []
             for h in hits:
                 if h.size == 0.0:
@@ -301,7 +460,9 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
 def _redact_and_write(page, hits: list, replace: str, fonts: dict, shrink: bool) -> list:
     notes = []
     for h in hits:
-        page.add_redact_annot(h.rect)
+        # redact MỌI dòng của cụm khớp (hit đa dòng có fragments từng dòng)
+        for fr in (h.fragments or [{"rect": h.rect}]):
+            page.add_redact_annot(fr["rect"])
     # text=PDF_REDACT_TEXT_REMOVE (0) mới là XÓA chữ. Các hằng REMOVE_INVISIBLE(=2)/NONE
     # nghĩa là GIỮ chữ -> đặt sai là chữ cũ còn nguyên, chữ mới đè lên thành chữ chồng.
     # images/graphics=NONE: không phá ảnh, đường kẻ, khung bảng quanh chữ.
@@ -310,6 +471,19 @@ def _redact_and_write(page, hits: list, replace: str, fonts: dict, shrink: bool)
                           text=fitz.PDF_REDACT_TEXT_REMOVE)
 
     for h in hits:
+        if len(h.fragments) > 1:
+            notes.append(f"trang {page.number+1}: chữ gốc trải {len(h.fragments)} dòng — "
+                         f"đã xóa đủ các dòng, chữ mới đặt ở dòng đầu "
+                         f"(PDF không tự dồn dòng, dòng sau sẽ trống)")
+        # "Giữ nguyên hình thái gốc": người dùng gõ NFC ('ễ' 1 ký tự) nhưng file
+        # lưu NFD ('e'+'ˆ'+'̣' tổ hợp) — thay bằng đúng chữ của nó mà vẫn render
+        # theo bản gõ thì dấu sẽ lệch sub-pixel. Normalized-bằng-nhau -> chèn
+        # NGUYÊN VĂN bản gốc của file (0 pixel khác biệt, idempotent thật sự).
+        text = replace
+        fr0 = h.fragments[0] if len(h.fragments) == 1 else None
+        if fr0 and "".join(_norm_char(c) for c in fr0["text"]) == \
+           "".join(_norm_char(c) for c in replace):
+            text = fr0["text"]
         info = fonts[h.font]
         kw = {"fontsize": h.size, "color": h.color, "render_mode": 0}
         if info["builtin"]:
@@ -325,28 +499,35 @@ def _redact_and_write(page, hits: list, replace: str, fonts: dict, shrink: bool)
             notes.append(f"trang {page.number+1}: không tìm được font phù hợp -> "
                          f"chữ mới sẽ khác font gốc")
 
-        width = measurer(replace, h.size)
+        width = measurer(text, h.size)
         if shrink and h.room > 0 and width > h.room + 0.5:
             new_size = round(h.size * h.room / width, 2)
             kw["fontsize"] = new_size
-            width = measurer(replace, new_size)
+            width = measurer(text, new_size)
             notes.append(f"trang {page.number+1}: thu nhỏ chữ {h.size} -> {new_size} "
                          f"để vừa chỗ trống (khác cỡ gốc)")
         if width > h.room + 0.5:
             notes.append(f"trang {page.number+1}: chữ mới dài hơn chỗ trống "
                          f"{round(width - h.room, 1)}pt -> sẽ đè chữ kế tiếp "
                          f"(PDF không tự dồn dòng)")
-        page.insert_text(fitz.Point(*h.baseline), replace, **kw)
+        page.insert_text(fitz.Point(*h.baseline), text, **kw)
     return notes
 
 
 def _metric_drift(info: dict, h: Hit) -> float | None:
-    """Rộng(chữ gốc bằng font thay thế) / rộng(chữ gốc thật trong PDF). 1.0 = hoàn hảo."""
-    if not info.get("file") or h.rect.width <= 0:
+    """Rộng(chữ gốc bằng font thay thế) / rộng(chữ gốc thật trong PDF). 1.0 = hoàn hảo.
+
+    Đo theo FRAGMENT ĐẦU TIÊN — cặp text/rect phải cùng một dòng, nếu không cụm
+    đa dòng sẽ cho số lệch giả tạo (text 2 dòng / rect 1 dòng).
+    """
+    fr = (h.fragments or [{}])[0]
+    text = fr.get("text") or h.text
+    width = fitz.Rect(fr["rect"]).width if fr.get("rect") else h.rect.width
+    if not info.get("file") or width <= 0:
         return None
     try:
-        return round(fitz.Font(fontfile=info["file"]).text_length(h.text, h.size)
-                     / h.rect.width, 4)
+        return round(fitz.Font(fontfile=info["file"]).text_length(text, h.size)
+                     / width, 4)
     except Exception:
         return None
 
