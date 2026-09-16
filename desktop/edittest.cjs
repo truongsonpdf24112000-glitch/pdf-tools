@@ -72,7 +72,7 @@ function check(name, cond, detail = '') {
 
     // nạp file fixture
     const input = await win.$('#file-input');
-    await input.setInputFiles(path.join(appDir, '..', 'test-sample.pdf'));
+    await input.setInputFiles(path.join(appDir, 'fixtures', 'edit-text-sample.pdf'));
     await win.waitForSelector('#et-rules [data-idx]', { timeout: 20000 });
     console.log('file loaded, edit-text UI rendered');
 
