@@ -142,7 +142,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(500, {"error": "Không sửa được file PDF này"})
 
         if "error" in res.report:
-            return self._json(400, {"error": res.report["error"]})
+            return self._json(422, res.report)   # veto: {error, rules, warnings} đủ cho UI
         if preview:
             return self._json(200, res.report)
         if not res.report.get("changes") or res.pdf is None:

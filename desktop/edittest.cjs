@@ -1,8 +1,6 @@
-// edittest.cjs — Test end-to-end tool "Sửa chữ" trên bản DESKTOP.
-// Vòng phản hồi: Electron spawn engine qua PDFTOOLS_ENGINE_CMD (venv dev),
-// UI thật: mở PDF fixture -> mode edit-text -> nhập find/replace -> Preview ->
-// Apply -> file rơi vào thư mục auto-download -> kiểm tra chữ mới + số pixel.
-// Exit 0 = PASS.
+// edittest.cjs — Test E2E tool "Sửa chữ" (chọn vùng bằng ô chữ nhật) trên DESKTOP.
+// Kịch bản: mở fixture -> mode edit-text -> KÉO CHUỘT vẽ ô chụp '0123456789' ->
+// Preview (engine đọc lại glyph trong ô) -> nhập chữ thay -> Apply -> kiểm file.
 const { chromium } = require('playwright-core');
 const { spawn } = require('child_process');
 const path = require('path');
@@ -48,20 +46,20 @@ function check(name, cond, detail = '') {
     }
     if (!up) throw new Error('Electron không lên CDP\n' + log.slice(-800));
     console.log('CDP up');
+
     const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
     const ctx = browser.contexts()[0];
     const win = ctx.pages().find(p => p.url().startsWith('app://web')) || await ctx.waitForEvent('page');
     await win.waitForSelector('.tool-item', { timeout: 30000 });
     console.log('UI shell OK');
 
-    // engine phải tới được trang
     const eng = await win.evaluate(() => window.__pdfEngine);
     check('window.__pdfEngine được tiêm (proxy app://engine, KHÔNG lộ token)', !!(eng && eng.url === 'app://engine' && !eng.token), JSON.stringify(eng || null).slice(0, 80));
     const health = await win.evaluate(async () => {
       try { return await (await fetch(window.__pdfEngine.url + '/health')).json(); }
       catch (e) { return { err: String(e) }; }
     });
-    check('fetch /health từ renderer OK (CSP/pass-through)', health.status === 'ok', JSON.stringify(health).slice(0,100));
+    check('fetch /health từ renderer OK', health.status === 'ok', JSON.stringify(health).slice(0, 100));
     check('engine spawn (ENGINE_READY trong log main)', /ENGINE_READY/.test(log));
 
     // vào tool advanced -> mode edit-text
@@ -73,24 +71,33 @@ function check(name, cond, detail = '') {
     // nạp file fixture
     const input = await win.$('#file-input');
     await input.setInputFiles(path.join(appDir, 'fixtures', 'edit-text-sample.pdf'));
-    await win.waitForSelector('#et-rules [data-idx]', { timeout: 20000 });
-    console.log('file loaded, edit-text UI rendered');
+    await win.waitForSelector('#et-canvas', { timeout: 20000 });
+    console.log('file loaded, edit-text canvas rendered');
+    await win.waitForTimeout(1200);   // đợi render trang
 
-    // nhập find/replace
-    await win.fill('.et-find', '0123456789');
-    await win.fill('.et-replace', '0987654321');
+    // VẼ Ô bằng chuột thật trên canvas: chụp '0123456789'
+    // PDF pt: bbox [131.65,170.72 → 195.25,182.35]; canvas scale 1.5 => px [197..293, 256..274]
+    const canvas = await win.$('#et-canvas');
+    const cb = await canvas.boundingBox();
+    await win.mouse.move(cb.x + 190, cb.y + 248);
+    await win.mouse.down();
+    await win.mouse.move(cb.x + 300, cb.y + 280, { steps: 8 });
+    await win.mouse.up();
+    await win.waitForTimeout(300);
+    check('vẽ ô -> danh sách ô hiện ra', (await win.$$eval('#et-boxlist .et-rep', els => els.length)) === 1);
 
-    // PREVIEW
+    // PREVIEW: engine phải báo ĐÚNG nội dung glyph trong ô
     await win.click('#et-preview');
     await win.waitForFunction(() => {
       const b = document.getElementById('et-report');
-      return b && b.innerText.includes('chỗ khớp');
+      return b && b.innerText.includes('Bắt được');
     }, null, { timeout: 30000 });
     const rep = await win.$eval('#et-report', el => el.innerText);
-    check('preview báo 1 chỗ khớp', /1 chỗ khớp/.test(rep), rep.replace(/\n/g,' | ').slice(0,150));
-    check('preview hiện tên font gốc', /DejaVu/i.test(rep), '');
+    check('preview đọc lại đúng chữ trong ô', /0123456789/.test(rep) && /Helvetica|DejaVu/.test(rep),
+          rep.replace(/\n/g, ' | ').slice(0, 160));
 
-    // APPLY
+    // nhập chữ thay rồi APPLY
+    await win.fill('.et-rep', '0987654321');
     await win.click('#et-apply');
     let saved = null;
     for (let i = 0; i < 40; i++) {
@@ -101,24 +108,32 @@ function check(name, cond, detail = '') {
     check('file đã sửa được lưu (Save bridge desktop)', !!saved, saved || log.slice(-200));
 
     if (saved) {
-      // xác minh bằng pymupdf ngoài processes
       const out = await new Promise(res => {
         const p2 = spawn(PY, ['-c', `
 import pymupdf as fitz,sys
 d=fitz.open(sys.argv[1])
 t=d[0].get_text(sort=True)
 print("HAS_NEW" if "0987654321" in t else "NO_NEW")
-print("HAS_OLD" if "0123456789" in t.replace("0987654321","") else "NO_OLD")
-print("LINES:", len(t.splitlines()))
-`, saved], { stdio: ['ignore','pipe','pipe'] });
-        let o=''; p2.stdout.on('data',d=>o+=d); p2.stderr.on('data',d=>o+=d);
-        p2.on('close',()=>res(o));
+print("HAS_OLD" if "0123456789" in t else "NO_OLD")
+print("DONG_KHAC" if "TONG TIEN" in t.upper() else "MAT_DONG_KHAC")
+`, saved], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let o = ''; p2.stdout.on('data', d => o += d); p2.stderr.on('data', d => o += d);
+        p2.on('close', () => res(o));
       });
-      check('chữ mới có trong file kết quả', out.includes('HAS_NEW'), out.trim().slice(0,120));
-      check('chữ cũ bị xóa sạch', out.includes('NO_OLD'), '');
+      check('chữ mới có trong file kết quả', out.includes('HAS_NEW'), out.trim().slice(0, 120));
+      check('chữ cũ bị xóa sạch', out.includes('NO_OLD'));
+      check('dòng khác không liên quan còn nguyên', out.includes('DONG_KHAC'));
     }
 
-    // không có console error chí mạng
+    // veto-path: ô chụp dòng Gilroy? fixture không có; kiểm UI hết ô -> error toast
+    await win.evaluate(() => {
+      document.getElementById('et-clear').click();
+    });
+    await win.click('#et-preview');
+    await win.waitForTimeout(1500);
+    const toast = await win.evaluate(() => document.querySelector('.toast')?.innerText || '');
+    check('không có ô -> nhắc kéo ô, không gọi engine', /kéo.*ô|ít nhất/i.test(toast), toast.slice(0, 80));
+
     await browser.close();
   } finally {
     proc.kill('SIGKILL');

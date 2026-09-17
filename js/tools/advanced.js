@@ -86,11 +86,13 @@ class PDFAdvancedTool {
     // extract-img
     // (uses shared state + backendUrl)
     // edit-text
-    this.etRules = [{ find: "", replace: "" }];
-    this.etPages = "";
-    this.etShrink = true;
+    this.etBoxes = {};          // {pageIdx: [{x,y,w,h} canvas px]}
+    this.etRep = {};            // {idxÔ: chữ thay}
+    this.etPage = 0;
+    this.etScalePx = 1.5;
     this.etPreview = null;      // báo cáo từ /edit-text/preview
     this.etResultBytes = null;
+    this.etFound = null;
     this.etEndpoint = undefined; // undefined = chưa kiểm tra | null = không có engine/backend
     // sign
     this.signImage = null;       // Uint8Array of signature image
@@ -377,10 +379,13 @@ class PDFAdvancedTool {
     this.signImage = null;
     this.signPlacements = [];
     this.signActivePage = 0;
-    this.etRules = [{ find: "", replace: "" }];
-    this.etPages = "";
+    this.etBoxes = {};
+    this.etRep = {};
+    this.etPage = 0;
     this.etPreview = null;
     this.etResultBytes = null;
+    this.etFound = null;
+    this.etEndpoint = undefined;
 
     hideLoading();
     const results = document.getElementById("results-area");
@@ -1702,13 +1707,18 @@ class PDFAdvancedTool {
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // SỬA CHỮ (edit-text) — thay chữ giữ đúng font/cỡ/màu bản gốc
-  // Cần backend (PyMuPDF): client không redact-theo-glyph được.
+  // SỬA CHỮ (edit-text) — kéo ô chữ nhật CHỤP TRÚNG chữ cần thay.
+  // Không phụ thuộc "tìm chuỗi": file Illustrator/PS, font lạ, dấu NFD,
+  // chữ tách mảnh... đều sửa được vì chọn bằng MẮT, engine chỉ đọc glyph
+  // nằm trong ô. Kèm ô "Chữ tìm thấy" để anh ĐỌC LẠI đúng nội dung engine
+  // bắt được trước khi ghi — hết cảnh chữ đè chữ không biết vì sao.
+  // Cần engine PyMuPDF: desktop (app://engine) hoặc backend web.
   // ═══════════════════════════════════════════════════════════════
 
   async checkEditText() {
-    this.etEndpoint = await getEditTextEndpoint();
-    // Vẽ lại CHỈ khi người dùng vẫn ở đúng mode (bản desktop chờ engine ~vài ms)
+    const ep = await getEditTextEndpoint();
+    if (ep && ep.desktop) this.etMode = "rect";        // mặc định kéo ô — dễ & đúng nhất
+    this.etEndpoint = ep;
     if (this.mode === "edit-text" && this._etVisible) {
       const results = document.getElementById("results-area");
       if (results) this.renderEditTextMode(results);
@@ -1717,7 +1727,7 @@ class PDFAdvancedTool {
 
   renderEditTextMode(results) {
     this._etVisible = true;
-    if (this.etEndpoint === undefined) { this.checkEditText(); return; }  // chờ kết quả, sẽ vẽ lại
+    if (this.etEndpoint === undefined) { this.checkEditText(); return; }
     if (!this.etEndpoint) {
       const desktop = !!(typeof window !== "undefined" && window.__pdfEngine);
       results.innerHTML =
@@ -1725,161 +1735,299 @@ class PDFAdvancedTool {
           '<div style="font-size:2.4rem;margin-bottom:12px;">🖥️</div>' +
           '<h2 style="margin-bottom:8px;">' + (desktop ? "Engine desktop chưa sẵn sàng" : "Cần bật backend để dùng tool này") + '</h2>' +
           '<p style="color:var(--text-muted);font-size:0.85rem;">' + (desktop
-            ? 'Không kết nối được engine sửa chữ cục bộ. Hãy đóng và mở lại ứng dụng.'
-            : 'Sửa chữ đồng nhất font cần engine PyMuPDF. Khởi động: <code>python3 backend/server.py</code>') + '</p>' +
+            ? "Không kết nối được engine sửa chữ cục bộ. Hãy đóng và mở lại ứng dụng."
+            : "Sửa chữ đồng nhất font cần engine PyMuPDF. Khởi động: <code>python3 backend/server.py</code>") + '</p>' +
         '</div>';
       return;
     }
 
-    const rules = this.etRules;
+    if (!this.etBoxes) this.etBoxes = {};              // {pageIdx: [rectCanvasPx]}
+    const page = this.etPage || 0;
+
     results.innerHTML =
-      '<div class="card" style="padding:24px;">' +
-        '<div style="display:flex;align-items:center;gap:10px;margin-bottom:6px;">' +
-          '<span style="font-size:1.5rem;">🅰️</span>' +
-          '<div><h2 style="margin:0;">Sửa chữ trong PDF</h2>' +
-          '<p style="margin:0;font-size:0.8rem;color:var(--text-muted);">' +
-          'Chữ mới được dựng lại bằng đúng font, cỡ, màu và đường chân chữ của bản gốc.</p></div>' +
+      '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">' +
+        '<span style="font-weight:600;">🅰️ Sửa chữ — kéo ô chụp trúng chữ cần thay</span>' +
+        '<button class="btn btn-secondary btn-sm" id="et-undo">↩️ Hoàn tác ô</button>' +
+        '<button class="btn btn-secondary btn-sm" id="et-clear">🗑️ Xóa hết ô</button>' +
+        '<span style="font-size:0.75rem;color:var(--text-muted);" id="et-count">0 ô đã vẽ</span>' +
+      '</div>' +
+      '<div style="display:flex;gap:12px;align-items:center;justify-content:center;margin-bottom:12px;">' +
+        '<button id="et-prev" class="btn btn-secondary btn-sm"' + (page <= 0 ? " disabled" : "") + '>◀ Trang trước</button>' +
+        '<span id="et-page-info" style="font-size:0.85rem;">Trang ' + (page + 1) + ' / ' + this.pageCount + '</span>' +
+        '<button id="et-next" class="btn btn-secondary btn-sm"' + (page >= this.pageCount - 1 ? " disabled" : "") + '>Trang sau ▶</button>' +
+      '</div>' +
+      '<div id="et-canvas-wrap" style="position:relative;display:flex;justify-content:center;">' +
+        '<div id="et-stage" style="position:relative;cursor:crosshair;border:1px solid var(--border);border-radius:8px;overflow:hidden;max-width:100%;">' +
+          '<canvas id="et-canvas"></canvas>' +
+          '<div id="et-overlay" style="position:absolute;top:0;left:0;pointer-events:none;"></div>' +
         '</div>' +
+      '</div>' +
+      '<div id="et-boxlist" style="margin-top:14px;display:flex;flex-direction:column;gap:10px;"></div>' +
+      '<div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap;">' +
+        '<button class="btn btn-accent" id="et-preview" style="flex:1;min-width:150px;padding:12px;">🔍 Xem trước</button>' +
+        '<button class="btn btn-primary" id="et-apply" style="flex:1;min-width:150px;padding:12px;">' +
+          (this.etResultBytes ? "⬇️ Tải PDF đã sửa" : "✏️ Sửa PDF") + '</button>' +
+      '</div>' +
+      '<p style="font-size:0.72rem;color:var(--text-muted);margin-top:10px;">' +
+        'B1 kéo ô quanh chữ • B2 nhập chữ thay • B3 Xem trước để ĐỌC LẠI đúng nội dung engine bắt được • B4 Sửa PDF. ' +
+        'PDF không tự dồn dòng — chữ mới dài hơn sẽ chiếm chỗ bên phải. ' +
+        'Chỉ dùng cho tài liệu của bạn.' +
+      '</p>' +
+      '<div id="et-report" style="margin-top:12px;"></div>';
 
-        '<div id="et-rules" style="margin-top:18px;display:flex;flex-direction:column;gap:10px;"></div>' +
-        '<button class="btn btn-secondary btn-xs" id="et-add-rule" style="margin-top:10px;">＋ Thêm cặp từ</button>' +
-
-        '<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:center;margin-top:18px;">' +
-          '<div class="form-group" style="margin:0;min-width:180px;">' +
-            '<label style="display:block;font-size:0.75rem;color:var(--text-muted);margin-bottom:4px;">Phạm vi trang</label>' +
-            '<input type="text" id="et-pages" class="input" placeholder="tất cả — vd: 1-3, 5" ' +
-            'value="' + this.escAttr(this.etPages) + '" style="width:100%;">' +
-          '</div>' +
-          '<label style="display:flex;align-items:center;gap:6px;font-size:0.8rem;cursor:pointer;">' +
-            '<input type="checkbox" id="et-shrink" ' + (this.etShrink ? 'checked' : '') + '> ' +
-            'Tự thu nhỏ nếu chữ mới dài hơn chỗ trống</label>' +
-        '</div>' +
-
-        '<div style="display:flex;gap:10px;margin-top:20px;flex-wrap:wrap;">' +
-          '<button class="btn btn-accent" id="et-preview" style="flex:1;min-width:160px;padding:12px;">' +
-            '🔍 Xem trước (đếm chỗ khớp)</button>' +
-          '<button class="btn btn-primary" id="et-apply" style="flex:1;min-width:160px;padding:12px;">' +
-            (this.etResultBytes ? '⬇️ Tải PDF đã sửa' : '✏️ Sửa PDF') + '</button>' +
-        '</div>' +
-        '<p style="font-size:0.72rem;color:var(--text-muted);margin-top:12px;">' +
-          '⚠️ PDF không tự dồn chữ: thay chữ dài hơn sẽ chiếm chỗ chữ kế bên. ' +
-          'Chỉ dùng cho tài liệu của bạn — sửa tài liệu đã phát hành của bên khác là giả mạo giấy tờ.' +
-        '</p>' +
-        '<div id="et-report" style="margin-top:16px;"></div>' +
-      '</div>';
-
-    this._etRenderRuleRows();
+    this.etScalePx = 1.5;                              // canvas px / pt (như redact)
+    this.etLoadPage(page);
+    this._etBindCanvas();
+    this._etRenderBoxList();
     this._etRenderReport();
 
-    document.getElementById("et-add-rule").addEventListener("click", () => {
-      this.etRules.push({ find: "", replace: "" });
-      this._etRenderRuleRows();
+    document.getElementById("et-prev")?.addEventListener("click", () => this.etLoadPage((this.etPage||0)-1));
+    document.getElementById("et-next")?.addEventListener("click", () => this.etLoadPage((this.etPage||0)+1));
+    document.getElementById("et-undo").addEventListener("click", () => {
+      const arr = this.etBoxes[this.etPage||0] || [];
+      arr.pop(); this.etRedrawOverlay(); this._etRenderBoxList(); this._etUpdateCount();
     });
-    document.getElementById("et-pages").addEventListener("input", (e) => {
-      this.etPages = e.target.value;
-    });
-    document.getElementById("et-shrink").addEventListener("change", (e) => {
-      this.etShrink = e.target.checked;
+    document.getElementById("et-clear").addEventListener("click", () => {
+      this.etBoxes = {}; this.etResults = null;
+      this.etRedrawOverlay(); this._etRenderBoxList(); this._etUpdateCount();
     });
     document.getElementById("et-preview").addEventListener("click", () => this.etRun(false));
     document.getElementById("et-apply").addEventListener("click", () => this.etRun(true));
   }
 
-  _etRenderRuleRows() {
-    const box = document.getElementById("et-rules");
-    if (!box) return;
-    box.innerHTML = this.etRules.map((r, i) =>
-      '<div style="display:flex;gap:8px;align-items:center;" data-idx="' + i + '">' +
-        '<input class="input et-find" placeholder="Chữ cần tìm" value="' + this.escAttr(r.find) + '" ' +
-          'style="flex:1;min-width:0;">' +
-        '<span style="color:var(--text-muted);">→</span>' +
-        '<input class="input et-replace" placeholder="Thay bằng" value="' + this.escAttr(r.replace) + '" ' +
-          'style="flex:1;min-width:0;">' +
-        '<button class="btn btn-secondary btn-xs et-del" title="Xóa dòng này" ' +
-          (this.etRules.length === 1 ? 'disabled' : '') + '>✕</button>' +
-      '</div>').join("");
+  async etLoadPage(pageIdx) {
+    pageIdx = Math.max(0, Math.min(pageIdx, this.pageCount - 1));
+    this.etPage = pageIdx;
+    const page = await this.pdfjsDoc.getPage(pageIdx + 1);
+    const vp = page.getViewport({ scale: this.etScalePx || 1.5 });
+    const canvas = document.getElementById("et-canvas");
+    if (!canvas) return;
+    canvas.width = vp.width; canvas.height = vp.height;
+    canvas.style.display = "block";
+    const ctx = canvas.getContext("2d");
+    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    const info = document.getElementById("et-page-info");
+    if (info) info.textContent = "Trang " + (pageIdx + 1) + " / " + this.pageCount;
+    document.getElementById("et-prev")?.setAttribute("disabled", pageIdx <= 0 ? "" : null);
+    document.getElementById("et-next")?.setAttribute("disabled", pageIdx >= this.pageCount - 1 ? "" : null);
+    this.etRedrawOverlay();
+    this._etUpdateCount();
+  }
 
-    box.querySelectorAll("[data-idx]").forEach(row => {
-      const i = Number(row.dataset.idx);
-      row.querySelector(".et-find").addEventListener("input", e => { this.etRules[i].find = e.target.value; });
-      row.querySelector(".et-replace").addEventListener("input", e => { this.etRules[i].replace = e.target.value; });
-      row.querySelector(".et-del").addEventListener("click", () => {
-        this.etRules.splice(i, 1);
-        if (!this.etRules.length) this.etRules.push({ find: "", replace: "" });
-        this.etPreview = null;
-        this._etRenderRuleRows(); this._etRenderReport();
+  _etBindCanvas() {
+    const canvas = document.getElementById("et-canvas");
+    if (!canvas) return;
+    let startX, startY, ghost, drawing = false;
+    canvas.addEventListener("mousedown", e => {
+      drawing = true;
+      const r = canvas.getBoundingClientRect();
+      startX = e.clientX - r.left; startY = e.clientY - r.top;
+      ghost = document.createElement("div");
+      ghost.style.cssText = "position:absolute;left:" + startX + "px;top:" + startY + "px;width:0;height:0;border:2px dashed var(--accent-primary,#ffb26b);background:rgba(255,178,107,0.12);pointer-events:none;";
+      document.getElementById("et-overlay").appendChild(ghost);
+    });
+    canvas.addEventListener("mousemove", e => {
+      if (!drawing || !ghost) return;
+      const r = canvas.getBoundingClientRect();
+      const x = e.clientX - r.left, y = e.clientY - r.top;
+      ghost.style.left = Math.min(startX, x) + "px";
+      ghost.style.top = Math.min(startY, y) + "px";
+      ghost.style.width = Math.abs(x - startX) + "px";
+      ghost.style.height = Math.abs(y - startY) + "px";
+    });
+    canvas.addEventListener("mouseup", e => {
+      if (!drawing) return;
+      drawing = false;
+      const r = canvas.getBoundingClientRect();
+      const x = e.clientX - r.left, y = e.clientY - r.top;
+      const w = Math.abs(x - startX), h = Math.abs(y - startY);
+      if (ghost) ghost.remove();
+      if (w > 6 && h > 6) {
+        const pg = this.etPage || 0;
+        if (!this.etBoxes[pg]) this.etBoxes[pg] = [];
+        this.etBoxes[pg].push({ x: Math.min(startX, x), y: Math.min(startY, y), w, h });
+        this.etResults = null;
+        this.etRedrawOverlay(); this._etRenderBoxList(); this._etUpdateCount();
+      }
+    });
+  }
+
+  _etCanvasRects() {
+    // gom mọi ô của mọi trang -> list kèm chỉ số trang (để đánh số & xóa)
+    const out = [];
+    Object.keys(this.etBoxes || {}).forEach(pg => {
+      this.etBoxes[pg].forEach((b, i) => out.push({ page: +pg, idx: i, ...b }));
+    });
+    return out;
+  }
+
+  etRedrawOverlay() {
+    const overlay = document.getElementById("et-overlay");
+    if (!overlay) return;
+    overlay.innerHTML = "";
+    const pg = this.etPage || 0;
+    (this.etBoxes[pg] || []).forEach((b, i) => {
+      const div = document.createElement("div");
+      div.style.cssText = "position:absolute;left:" + b.x + "px;top:" + b.y + "px;width:" + b.w + "px;height:" + b.h + "px;border:2px solid var(--accent-primary,#ffb26b);background:rgba(255,178,107,0.15);border-radius:3px;";
+      div.innerHTML = "<span style=\"position:absolute;top:-9px;left:-2px;font-size:0.65rem;background:var(--accent-primary,#ffb26b);color:#111;border-radius:8px;padding:0 5px;font-weight:700;\">" +
+        (this._etGlobalIndex(pg, i)) + "</span>";
+      overlay.appendChild(div);
+    });
+  }
+
+  _etGlobalIndex(pg, i) {
+    let n = 0;
+    for (const p of Object.keys(this.etBoxes).map(Number).sort((a, b) => a - b)) {
+      if (p === pg) return n + i + 1;
+      n += this.etBoxes[p].length;
+    }
+    return n + i + 1;
+  }
+
+  _etUpdateCount() {
+    const el = document.getElementById("et-count");
+    if (el) el.textContent = this._etCanvasRects().length + " ô đã vẽ";
+  }
+
+  _etRenderBoxList() {
+    const box = document.getElementById("et-boxlist");
+    if (!box) return;
+    const rects = this._etCanvasRects();
+    if (!rects.length) {
+      box.innerHTML = '<div style="font-size:0.78rem;color:var(--text-muted);text-align:center;padding:8px;">Chưa có ô nào — kéo chuột chữ nhật quanh chữ cần thay trên trang.</div>';
+      return;
+    }
+    const s = this.etScalePx || 1.5;
+    box.innerHTML = rects.map((r, k) => {
+      const found = this.etFound && this.etFound[k];
+      const txt = found ? this.escAttr(found.text_in_rect || found.text || "") : "";
+      const style = found ? (" · " + this.escAttr((found.font || "").replace(/^[A-Z]{6}\+/, "")) + " " + found.size + "pt") : "";
+      const warn = found && found.warning ? '<div style="font-size:0.68rem;color:var(--warning);">⚠️ ' + this.escAttr(found.warning) + "</div>" : "";
+      const note = found && found.nothing ? '<div style="font-size:0.68rem;color:var(--danger,#ff6b6b);">Ô trống — kéo lại trúng chữ</div>' : "";
+      return '<div style="display:flex;gap:8px;align-items:center;padding:8px 10px;border:1px solid var(--border);border-radius:10px;background:var(--bg-card-solid);">' +
+        '<span style="min-width:22px;height:22px;border-radius:50%;background:var(--accent-primary,#ffb26b);color:#111;font-size:0.72rem;font-weight:700;display:flex;align-items:center;justify-content:center;">' + (k + 1) + '</span>' +
+        '<div style="flex:1;min-width:0;">' +
+          '<div style="font-size:0.72rem;color:var(--text-muted);">Trang ' + (r.page + 1) + " · " + (found ? "quét thấy: <em>\"" + txt + "\"</em>" + style : "bấm Xem trước để kiểm tra ô") + '</div>' +
+          warn + note +
+          '<input class="input et-rep" data-k="' + k + '" placeholder="nhập chữ thay thế cho ô ' + (k + 1) + '..." style="width:100%;margin-top:6px;">' +
+        '</div>' +
+        '<button class="btn btn-secondary btn-xs et-del" data-k="' + k + '" title="Xóa ô này">✕</button>' +
+      '</div>';
+    }).join("");
+    box.querySelectorAll(".et-rep").forEach(inp => {
+      inp.addEventListener("input", e => {
+        const k = Number(e.target.dataset.k);
+        const r = this._etCanvasRects()[k];
+        if (!r) return;
+        if (!this.etRep) this.etRep = {};
+        this.etRep[k] = e.target.value;
+      });
+      if (this.etRep && this.etRep[Number(inp.dataset.k)]) inp.value = this.etRep[Number(inp.dataset.k)];
+    });
+    box.querySelectorAll(".et-del").forEach(b => {
+      b.addEventListener("click", e => {
+        const k = Number(e.currentTarget.dataset.k);
+        const r = this._etCanvasRects()[k];
+        if (!r) return;
+        this.etBoxes[r.page].splice(r.idx, 1);
+        if (!this.etBoxes[r.page].length) delete this.etBoxes[r.page];
+        this.etResults = null; this.etFound = null;
+        this.etRedrawOverlay(); this._etRenderBoxList(); this._etUpdateCount();
       });
     });
   }
 
-  _etCollect() {
-    const rules = this.etRules
-      .map(r => ({ find: r.find.trim(), replace: r.replace.trim() }))
-      .filter(r => r.find && r.replace);
-    if (!rules.length) { showToast("Nhập chữ cần tìm và chữ thay thế trước đã.", "error"); return null; }
-    const bad = rules.find(r => r.find.length > 300 || r.replace.length > 2000);
-    if (bad) { showToast("Chữ quá dài — hãy sửa từng đoạn ngắn.", "error"); return null; }
+  _etBuildPayload(apply) {
+    const s = this.etScalePx || 1.5;
+    const rects = this._etCanvasRects();
+    if (!rects.length) { showToast("Kéo ít nhất 1 ô quanh chữ cần thay trước đã.", "error"); return null; }
+    this.etRep = this.etRep || {};
+    const rules = [];
+    for (let k = 0; k < rects.length; k++) {
+      const repl = (this.etRep[k] || "").trim();
+      if (!repl && apply) { showToast("Nhập chữ thay thế cho ô " + (k + 1) + " (hoặc xóa ô đó).", "error"); return null; }
+      if (repl.length > 2000) { showToast("Chữ thay quá dài — sửa từng đoạn ngắn.", "error"); return null; }
+      const r = rects[k];
+      rules.push({ page: r.page + 1,
+                   rect: [+(r.x / s).toFixed(2), +(r.y / s).toFixed(2),
+                          +((r.x + r.w) / s).toFixed(2), +((r.y + r.h) / s).toFixed(2)],
+                   replace: repl });
+    }
     return rules;
   }
 
   async etRun(apply) {
     const ep = this.etEndpoint || await getEditTextEndpoint();
     if (!ep) { showToast("Engine/backend chưa sẵn sàng.", "error"); return; }
-    const rules = this._etCollect();
+    const rules = this._etBuildPayload(apply);
     if (!rules) return;
 
     const btn = document.getElementById(apply ? "et-apply" : "et-preview");
     const other = document.getElementById(apply ? "et-preview" : "et-apply");
-    const original = btn.textContent;
     btn.disabled = true; if (other) other.disabled = true;
-    btn.textContent = apply ? "⏳ Đang sửa..." : "⏳ Đang dò...";
+    btn.textContent = apply ? "⏳ Đang sửa..." : "⏳ Đang quét ô...";
     showLoading(document.getElementById("results-area"));
     const lt = document.querySelector(".loading-text");
-    if (lt) lt.textContent = apply ? "Đang sửa chữ trong PDF..." : "Đang tìm chữ trong PDF...";
+    if (lt) lt.textContent = apply ? "Đang sửa chữ trong PDF..." : "Đang đọc chữ trong các ô...";
 
     const fd = new FormData();
     fd.append("file", new Blob([this.bytes], { type: "application/pdf" }), this.fileName || "doc.pdf");
     fd.append("rules", JSON.stringify(rules));
-    if (this.etPages.trim()) fd.append("pages", this.etPages.trim());
-    fd.append("shrink", this.etShrink ? "1" : "0");
 
     try {
       const headers = ep.token ? { "X-PDFTools-Token": ep.token } : {};
       const resp = await fetch(`${ep.url}/edit-text${apply ? "" : "/preview"}`,
                                { method: "POST", body: fd, headers });
       if (!resp.ok) {
-        const data = await resp.json().catch(() => ({}));
+        let data = {};
+        try { data = await resp.json(); } catch {}
+        // 422 veto / 400: engine từ chối — HIỆN BÁO CÁO để người dùng hiểu vì sao
+        if (data.rules) { this.etPreview = data; this._mapFound(data); }
+        if (resp.status === 422) {
+          this._etRenderReport();
+          showToast(data.error || "Engine từ chối sửa (xem cảnh báo).", "error");
+          return;
+        }
         throw new Error(data.error || ("Lỗi " + resp.status));
       }
 
       if (apply) {
-        // KHÔNG được gọi resp.json() trước đó — body chỉ đọc được 1 lần
         const blob = await resp.blob();
         this.etResultBytes = new Uint8Array(await blob.arrayBuffer());
         PDFEngine.download(this.etResultBytes, (this.fileName || "doc").replace(/\.pdf$/i, "") + "_da_sua.pdf");
-        showToast("Đã sửa " + rules.length + " quy tắc — file đang tải về.", "success");
+        showToast("Đã sửa xong — file đang tải về. MỞ LẠI file gốc cạnh file mới để so.", "success");
       } else {
-        this.etPreview = await resp.json();
+        const data = await resp.json();
+        this.etPreview = data;
         this.etResultBytes = null;
-        const n = this.etPreview.total_hits ?? 0;
-        showToast(n ? `Tìm thấy ${n} chỗ khớp. Kiểm tra báo cáo rồi bấm Sửa PDF.`
-                    : "Không tìm thấy chữ nào khớp trong file.", n ? "success" : "error");
+        this._mapFound(data);
+        const n = data.total_hits ?? 0;
+        showToast(n ? `Quét ${rules.length} ô: thấy ${n} cụm chữ. Kiểm tra ô nào bắt đúng chưa rồi bấm Sửa.`
+                    : "Không ô nào chụp trúng chữ — kéo lại ô phủ thân chữ.", n ? "success" : "error");
       }
+      this._etRenderBoxList();
       this._etRenderReport();
-      const ab = document.getElementById("et-apply");
-      if (ab && this.etResultBytes) ab.textContent = "⬇️ Tải PDF đã sửa";
     } catch (err) {
       console.error("edit-text error:", err);
       showToast("Không sửa được: " + err.message, "error");
     } finally {
       hideLoading();
-      btn.disabled = false; if (other) other.disabled = false;
       const pb = document.getElementById("et-preview");
-      if (pb) pb.textContent = "🔍 Xem trước (đếm chỗ khớp)";
+      if (pb) { pb.disabled = false; pb.textContent = "🔍 Xem trước"; }
       const ab = document.getElementById("et-apply");
-      if (ab) ab.textContent = this.etResultBytes ? "⬇️ Tải PDF đã sửa" : "✏️ Sửa PDF";
-      if (apply && btn === ab && !this.etResultBytes) btn.textContent = original;
+      if (ab) { ab.disabled = false; ab.textContent = this.etResultBytes ? "⬇️ Tải PDF đã sửa" : "✏️ Sửa PDF"; }
     }
+  }
+
+  _mapFound(rep) {
+    // khớp từng ô đã vẽ với hit trả về (thứ tự rules = thứ tự ô)
+    const found = [];
+    this.etFound = found;
+    (rep.rules || []).forEach((r, i) => {
+      const hits = r.hits || [];
+      if (!hits.length) found[i] = { nothing: true };
+      else found[i] = hits[0];
+    });
   }
 
   _etRenderReport() {
@@ -1887,46 +2035,26 @@ class PDFAdvancedTool {
     if (!box) return;
     const rep = this.etPreview;
     if (!rep) { box.innerHTML = ""; return; }
-
     const rows = [];
-    (rep.rules || []).forEach(r => {
+    (rep.rules || []).forEach((r, i) => {
       const hits = r.hits || [];
-      const head = '<div style="font-size:0.8rem;margin-top:10px;color:var(--text-muted);">' +
-        '“' + this.escAttr(r.find) + '” → “' + this.escAttr(r.replace) + '”: ' +
-        '<strong style="color:' + (hits.length ? 'var(--success)' : 'var(--warning)') + '">' +
-        (hits.length ? hits.length + " chỗ khớp" : "KHÔNG tìm thấy") + "</strong></div>";
-      rows.push(head);
+      rows.push('<div style="font-size:0.78rem;margin-top:8px;"><strong>Ô ' + (i + 1) + ':</strong> → “' + this.escAttr(r.replace) + '” </div>');
       hits.forEach(h => {
-        const issues = [];
-        if (h.warning) issues.push(h.warning);
-        if (h.metric_drift && Math.abs(h.metric_drift - 1) > 0.02)
-          issues.push("font lệch số đo " + Math.round((h.metric_drift - 1) * 100) + "%");
-        if (h.missing_glyphs && h.missing_glyphs.length)
-          issues.push("font thiếu ký tự: " + h.missing_glyphs.join(" "));
-        const ok = !issues.length;
+        const ok = !h.warning;
         rows.push(
-          '<div style="display:flex;gap:8px;align-items:flex-start;font-size:0.75rem;padding:6px 10px;' +
-          'margin-top:4px;border-radius:8px;background:var(--bg-card-solid);border:1px solid ' +
-          (ok ? 'var(--border)' : 'var(--warning)') + ';">' +
-            '<span>' + (ok ? '✅' : '⚠️') + '</span>' +
-            '<div style="flex:1;">' +
-              '<div>Trang <strong>' + h.page + '</strong> · ' + this.escAttr(h.font || "?") +
-              ' · cỡ ' + h.size + 'pt · RGB ' + (h.color || []).map(c => Math.round(c * 255)).join(',') + '</div>' +
-              (issues.length ? '<div style="color:var(--warning);">' + this.escAttr(issues.join(" · ")) + '</div>' : '') +
-            '</div>' +
-          '</div>');
+          '<div style="display:flex;gap:8px;align-items:flex-start;font-size:0.74rem;padding:6px 10px;margin-top:4px;border-radius:8px;background:var(--bg-card-solid);border:1px solid ' + (ok ? "var(--border)" : "var(--warning)") + ';">' +
+            '<span>' + (h.text_in_rect || h.text ? (ok ? "✅" : "⚠️") : "⛔") + '</span><div style="flex:1;">' +
+            (h.text_in_rect || h.text
+              ? '<div>Bắt được: <em>&ldquo;' + this.escAttr(h.text_in_rect || h.text) + '&rdquo;</em></div><div style="color:var(--text-muted);">' + this.escAttr(h.font || "?") + " · " + h.size + "pt · RGB " + (h.color || []).map(c => Math.round(c * 255)).join(",") + (h.room_pt ? " · chỗ trống " + h.room_pt + "pt" : "") + '</div>'
+              : '<div style="color:var(--danger,#ff6b6b);">Ô trống — không có glyph nào trong ô</div>') +
+            (h.warning ? '<div style="color:var(--warning);">⚠ ' + this.escAttr(h.warning) + '</div>' : "") +
+            "</div></div>");
       });
     });
-
-    const warns = (rep.warnings || []).map(w =>
-      '<div style="font-size:0.72rem;color:var(--warning);margin-top:6px;">⚠️ ' + this.escAttr(w) + '</div>').join("");
-
-    box.innerHTML =
-      '<div style="border-top:1px solid var(--border);padding-top:8px;">' +
-        '<div style="font-size:0.78rem;font-weight:600;">Kết quả dò tìm</div>' +
-        (rows.join("") || '<div style="font-size:0.75rem;color:var(--text-muted);">Chưa dò.</div>') +
-        warns +
-      '</div>';
+    const veto = rep.error ? '<div style="font-size:0.78rem;color:var(--danger,#ff6b6b);margin-top:8px;font-weight:600;">🚫 ' + this.escAttr(rep.error) + '</div>' : "";
+    box.innerHTML = '<div style="border-top:1px solid var(--border);padding-top:8px;">' +
+      '<div style="font-size:0.78rem;font-weight:600;">Engine đọc được gì trong các ô</div>' +
+      rows.join("") + veto + "</div>";
   }
 
   esc(s) {

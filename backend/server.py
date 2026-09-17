@@ -911,7 +911,8 @@ def edit_text():
 
     report = res.report
     if 'error' in report:
-        return jsonify({'error': report['error']}), 400
+        # 422: request hợp lệ nhưng engine từ chối ghi (thiếu font khớp...)
+        return jsonify(report), 422
     if preview:
         return jsonify(report)
     if not report.get('changes') or res.pdf is None:

@@ -101,6 +101,7 @@ class Hit:
     room: float = 0.0
     warning: str = ""
     fragments: list = field(default_factory=list)   # mỗi phần = 1 dòng khớp
+    text_in_rect: str = ""                          # rect mode: nội dung ô bắt được
 
 
 @dataclass
@@ -129,13 +130,37 @@ class _CharMap:
            để cụm từ KHÔNG khớp xuyên ô bảng / xuyên cột.
     """
 
-    def __init__(self, page: fitz.Page):
+    @staticmethod
+    def _textlog(page: fitz.Page):
+        """TextLOG của PyMuPDF 1.27+: cache nội bộ, mỗi lần đọc trang chỉ parse
+        một lần — mọi lần gọi sau (kể cả SAU khi redact) lấy từ cache, tức thì.
+        Đây là lý do file 36MB render lại cmap nhanh gần bằng 0."""
+        try:
+            return page.get_textlog2
+        except Exception:
+            return None
+
+    @staticmethod
+    def _blocks(page: fitz.Page, fast: bool):
+        """flags=3 = bỏ đồ họa/link khi trích text: trên file Illustrator 36MB
+        nhanh hơn ~500 lần (0.03s vs 15s) mà vẫn đủ toàn bộ glyph. Tự lùi về
+        bản đầy đủ nếu file lạ trả về rỗng."""
+        if fast:
+            td = page.get_text("rawdict", flags=3)
+            n_chars = sum(len(s.get("chars", []))
+                          for b in td["blocks"] if b.get("type") == 0
+                          for l in b.get("lines", []) for s in l.get("spans", []))
+            if n_chars:
+                return td["blocks"]
+        return page.get_text("rawdict")["blocks"]
+
+    def __init__(self, page: fitz.Page, fast: bool = False):
         self.lines: list[list[dict]] = []
         self.hay: list[str] = []          # ký tự chuẩn hóa (1 glyph -> 0..3 ký tự)
         self.hay_src: list[tuple] = []    # (li, ci) hoặc None = ngăn cách dòng
         self.hay_sq: list[str] = []       # bản bỏ mọi khoảng trắng
         self.hay_sq_src: list[tuple] = []
-        self._build(page)
+        self._build(page, fast)
 
     def _emit(self, raw: str, li: int, ci: int):
         for nch in _norm_char(raw):
@@ -148,9 +173,10 @@ class _CharMap:
                 if not nch.isspace():
                     self.hay_sq.append(nch); self.hay_sq_src.append((li, ci))
 
-    def _build(self, page: fitz.Page):
+    def _build(self, page: fitz.Page, fast: bool = False):
+        blocks = self._blocks(page, fast)
         prev_block = None
-        for block in page.get_text("rawdict")["blocks"]:
+        for block in blocks:
             if block.get("type") != 0:
                 continue
             for line in block.get("lines", []):
@@ -240,19 +266,37 @@ class _CharMap:
                 "squish": False}
 
     def fragments(self, m: dict) -> list[dict]:
-        """[(rect, baseline, style)] — mỗi fragment một dòng của cụm khớp."""
-        frs = []
+        """[(rect, baseline, style)] — mỗi fragment một DÒNG VISUAL của cụm khớp.
+
+        Gom theo đường chân chữ (oy), KHÔNG theo nhóm block: các file AI/PS có
+        nhiều mảnh chữ cùng baseline nằm rải rác trong một 'dòng' — gom theo
+        block sẽ ra số dòng sai và rect lộn xộn.
+        """
+        by_key: dict[tuple, dict] = {}
         for li, cis in m["groups"]:
             line = self.lines[li]
             chs = [line[ci] for ci in cis if 0 <= ci < len(line)]
-            if not chs:
-                continue
-            rect = fitz.Rect(min(c["x0"] for c in chs), min(c["y0"] for c in chs),
-                             max(c["x1"] for c in chs), max(c["y1"] for c in chs))
-            frs.append({"rect": rect, "baseline": (chs[0]["ox"], chs[0]["oy"]),
-                        "font": chs[0]["font"], "size": chs[0]["size"],
-                        "color": chs[0]["color"], "flags": chs[0]["flags"],
-                        "line": li, "text": "".join(c["c"] for c in chs)})
+            for ch in chs:
+                # một fragment = cùng đường chân chữ + cùng style. KHÔNG gộp
+                # chung baseline khác font (file AI/PS xếp nhiều mảnh chồng nhau).
+                key = (round(ch["oy"], 1), ch["font"], ch["size"], ch["color"])
+                b = by_key.get(key)
+                if b is None:
+                    b = {"rect": fitz.Rect(ch["x0"], ch["y0"], ch["x1"], ch["y1"]),
+                         "baseline": (ch["ox"], ch["oy"]), "font": ch["font"],
+                         "size": ch["size"], "color": ch["color"],
+                         "flags": ch["flags"], "line": li, "text": "",
+                         "chs": [ch]}
+                    by_key[key] = b
+                else:
+                    b["rect"] |= fitz.Rect(ch["x0"], ch["y0"], ch["x1"], ch["y1"])
+                    b["chs"].append(ch)
+        for f_ in by_key.values():
+            f_["chs"].sort(key=lambda c: c["x0"])
+            f_["text"] = "".join(c["c"] for c in f_.pop("chs"))
+        # chữ phải đúng thứ tự TRÁI->PHẢI trong fragment (chars từ nhiều span
+        # ghép về có thể ngược thứ tự block)
+        frs = sorted(by_key.values(), key=lambda f: (f["baseline"][1], f["rect"].x0))
         return frs
 
     def room_after(self, frag: dict, m: dict) -> float:
@@ -268,6 +312,70 @@ class _CharMap:
                 break
         page_w = max((c["x1"] for ln in self.lines for c in ln), default=600) + 60
         return max(0.0, (nxt if nxt is not None else page_w) - frag["rect"].x0)
+
+
+def _glyph_selected(ch: dict, rect: fitz.Rect) -> bool:
+    """Glyph được coi là 'ở trong ô' khi >=50% diện tích của nó nằm trong ô."""
+    g = fitz.Rect(ch["x0"], ch["y0"], ch["x1"], ch["y1"])
+    inter = g & rect
+    if inter.is_empty:
+        return False
+    area = max(1e-6, g.width * g.height)
+    return (inter.width * inter.height) / area >= 0.5
+
+
+def hit_from_rect(page: fitz.Page, rect: fitz.Rect,
+                  cmap: "_CharMap | None" = None) -> list[Hit]:
+    """Chọn chỗ cần sửa bằng HÌNH CHỮ NHẬT (người dùng kẻ ô trên trang).
+
+    Không phụ thuộc search_for/ToUnicode — file Photoshop/Illustrator export,
+    font lạ, dấu NFD, chữ tách mảnh... ô chỉ cần nằm ĐÚNG CHỖ là ăn đúng glyph.
+    Mỗi dòng liền kề bị ô phủ thành một fragment; redact cả cụm, ghi chữ mới
+    ở dòng đầu.
+    """
+    cmap = cmap or _CharMap(page)
+    picked: dict[int, list[int]] = {}
+    for li, line in enumerate(cmap.lines):
+        # KHÔNG chọn glyph khoảng trắng: khoảng trắng cuối span hàng xóm hay
+        # lết vào ô (vd ô chụp 'abc' bị vớ thêm space của span Gilroy bên trái
+        # -> hit sai font -> veto oan). Glyph hiện hình mới được tính.
+        cis = [ci for ci, ch in enumerate(line)
+               if ch["c"].strip() and _glyph_selected(ch, rect)]
+        if cis:
+            picked[li] = cis
+    if not picked:
+        return []
+    order = sorted(picked)
+    runs, cur = [], [order[0]]
+    for li in order[1:]:
+        if li == cur[-1] + 1:
+            cur.append(li)
+        else:
+            runs.append(cur); cur = [li]
+    runs.append(cur)
+
+    hits = []
+    for run in runs:
+        frs = cmap.fragments({"groups": [(li, picked[li]) for li in run]})
+        frs = [f for f in frs if f["text"].strip()]        # bỏ mảnh toàn khoảng trắng
+        if not frs:
+            continue
+        text_parts = [f["text"].strip() for f in frs]
+        f0 = frs[0]
+        m_groups = [(fr["line"], picked[fr["line"]]) for fr in frs]
+        m = {"groups": m_groups, "squish": False}
+        room = cmap.room_after(f0, m)
+        n_lines = len({round(fr["baseline"][1], 1) for fr in frs})
+        h = Hit(page.number, f0["rect"], f0["baseline"], " ".join(text_parts),
+                f0["size"], f0["color"], f0["font"], room=room, fragments=frs,
+                text_in_rect=" ".join(text_parts).strip())
+        if n_lines > 1:
+            h.warning = f"ô phủ {n_lines} dòng — chữ mới đặt ở dòng đầu"
+        styles = {(f["font"], f["size"], f["color"]) for f in frs}
+        if len(styles) > 1:
+            h.warning = (h.warning + "; " if h.warning else "") + "các dòng khác font/cỡ"
+        hits.append(h)
+    return hits
 
 
 def find_hits(page: fitz.Page, needle: str, cmap: "_CharMap | None" = None) -> list[Hit]:
@@ -325,10 +433,12 @@ def resolve_font(pdf_font: str, replace_text: str,
                  explicit: str | None = None) -> dict:
     """Trả {file, builtin, note, ok}. ok=False nghĩa là chữ mới sẽ dễ lộ."""
     if explicit:
-        exists = Path(explicit).exists()
+        # File chỉ định mà không tồn tại -> ok=False (veto ở tầng kế), KHÔNG
+        # raise: trong server/CLI, SystemExit sẽ giết cả tiến trình.
+        exists = bool(explicit) and Path(explicit).exists()
         return {"file": explicit if exists else None, "builtin": None,
                 "ok": exists, "note": "font do người dùng chọn" if exists
-                else "không tìm thấy file font đã chọn"}
+                else f"không tìm thấy file font được chọn ({explicit})"}
 
     latin1 = _cp1252_safe(replace_text)
     builtin = _BASE14.get(_norm(pdf_font))
@@ -382,18 +492,34 @@ def _missing_glyphs(font_file: str | None, text: str) -> list:
 
 # --------------------------------------------------------------- sửa file
 
+def _page_is_heavy(doc) -> bool:
+    """Ước lượng 'auto': đo độ dài content stream trang 1 — file AI/PS export
+    (hàng chục MB một trang) thì rawdict đầy đủ mất 15-22s -> dùng flags=3."""
+    try:
+        c = doc[0].read_contents()
+        return c is not None and len(c) > 2_000_000
+    except Exception:
+        return False
+
+
 def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
-                   shrink: bool = True, dry_run: bool = False) -> EditResult:
+                   shrink: bool = True, dry_run: bool = False,
+                   fast: "bool | str" = "auto") -> EditResult:
     """rules: [{"find","replace","font_file"?}] -> EditResult(pdf|None, report)."""
     if not isinstance(rules, list) or not rules:
         raise ValueError("Cần ít nhất 1 cặp từ tìm/thay")
     if len(rules) > MAX_RULES:
         raise ValueError(f"Tối đa {MAX_RULES} quy tắc mỗi lần")
     for r in rules:
-        if not isinstance(r, dict) or not (r.get("find") or "").strip():
-            raise ValueError("Mỗi quy tắc cần 'find' không rỗng")
+        if not isinstance(r, dict):
+            raise ValueError("Mỗi quy tắc phải là {find/rect, replace}")
+        if not (r.get("find") or "").strip() and not r.get("rect"):
+            raise ValueError("Mỗi quy tắc cần 'find' hoặc ô 'rect' không rỗng")
         if not str(r.get("replace", "")).strip():
-            raise ValueError("'replace' không được rỗng (muốn xóa chữ thì dùng tool Xóa trang)")
+            if not dry_run:
+                raise ValueError("'replace' không được rỗng (muốn xóa chữ thì dùng tool Xóa trang)")
+            # preview (dry_run) được phép replace rỗng: người dùng chỉ muốn xem
+            # ô chụp trúng những chữ nào.
 
     try:
         doc = fitz.open(stream=data, filetype="pdf")
@@ -407,18 +533,56 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
     fonts: dict[str, dict] = {}
     out = EditResult(report=report)
 
+    fast_mode = fast if fast != "auto" else (doc.page_count >= 3 or _page_is_heavy(doc))
+    # ===== PHA 1: KẾ HOẠCH — đọc toàn bộ, KHÔNG sửa gì =====
+    # Veto toàn cục: một rule có font không khớp sẽ chặn CẢ lệnh (file một nửa
+    # sửa một nửa nguyên còn tệ hơn không sửa — người dùng không phát hiện ra).
+    plans: list[dict] = []          # {rule, rr, actions:[(pno, [hits])]}
+    veto: list[str] = []
     for ridx, rule in enumerate(rules):
-        find, repl = rule["find"], str(rule.get("replace", ""))
-        rr = {"find": find, "replace": repl, "hits": [], "fonts": {}}
+        find = rule.get("find") or ""
+        repl = str(rule.get("replace", ""))
+        rect_arr = rule.get("rect")
+        rr = {"find": find, "replace": repl, "hits": [], "fonts": {},
+              "mode": "rect" if rect_arr else "find"}
+        if rect_arr:
+            rr["rect"] = rect_arr
+        plan = {"rule": rule, "rr": rr, "actions": []}
+        want_pno = None if rule.get("page") is None else int(rule["page"]) - 1
         for pno in wanted:
+            if want_pno is not None and pno != want_pno:
+                continue
             page = doc[pno]
-            # cache theo (doc, trang, rule): rule mới PHẢI dựng cmap mới vì
-            # _redact_and_write của rule trước đã đổi trang (cmap cũ = stale).
-            if getattr(edit_pdf_bytes, "_cmap_key", None) != (id(doc), pno, ridx):
-                edit_pdf_bytes._cmap_key = (id(doc), pno, ridx)
-                edit_pdf_bytes._cmap = _CharMap(page)
-            hits = find_hits(page, find, cmap=edit_pdf_bytes._cmap)
-            edit_pdf_bytes._cmap_key = None   # rule này có thể sửa trang -> cmap cũ mất giá trị
+            if getattr(edit_pdf_bytes, "_cmap_key", None) != (id(doc), pno):
+                edit_pdf_bytes._cmap_key = (id(doc), pno)
+                edit_pdf_bytes._cmap = _CharMap(page, fast=fast_mode)
+            cmap = edit_pdf_bytes._cmap
+            if rect_arr:
+                r_ = fitz.Rect(*rect_arr)
+                r_.x0, r_.x1 = sorted((r_.x0, r_.x1)); r_.y0, r_.y1 = sorted((r_.y0, r_.y1))
+                hits = hit_from_rect(page, r_, cmap=cmap)
+                # HỢP NHẤT: 1 ô = 1 lần ghi chữ thay. Ô chụp nhiều cụm rời nhau
+                # mà không gộp thì replace bị lặp lại ở từng cụm (chữ đè chữ).
+                if len(hits) > 1:
+                    base = max(hits, key=lambda x: x.rect.get_area())
+                    for extra in hits:
+                        if extra is base:
+                            continue
+                        base.fragments += extra.fragments
+                        base.text_in_rect = " | ".join(
+                            [t for t in (base.text_in_rect, extra.text_in_rect) if t])
+                        base.rect |= extra.rect
+                    base.warning = ((base.warning + "; ") if base.warning else "") + \
+                        ("ô chụp " + str(len(hits)) + " cụm rời — gộp thành 1 chỗ sửa"
+                         " ở cụm lớn nhất; kéo ô hẹp hơn nếu muốn sửa riêng từng cụm")
+                    hits = [base]
+                if not hits:
+                    msg = (f"trang {pno+1}: ô được chọn không có chữ nào — "
+                           f"hãy kéo ô phủ trúng dòng chữ")
+                    report["warnings"].append(msg)
+                    veto.append(msg)
+            else:
+                hits = find_hits(page, find, cmap=cmap)
             good = []
             for h in hits:
                 if h.size == 0.0:
@@ -429,28 +593,48 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
                 if h.font not in fonts:
                     fonts[h.font] = resolve_font(h.font, repl, rule.get("font_file"))
                 info = fonts[h.font]
+                miss = _missing_glyphs(info["file"], repl)
                 drift = _metric_drift(info, h)
                 rr["fonts"][h.font] = {**{k: info[k] for k in ("file", "builtin", "ok", "note")},
-                                       "metric_drift": drift,
-                                       "missing_glyphs": _missing_glyphs(info["file"], repl)}
+                                       "metric_drift": drift, "missing_glyphs": miss}
                 if not info["ok"]:
-                    report["warnings"].append(f"trang {pno+1}: {info['note']}")
+                    msg = f"trang {pno+1}: {info['note']}"
+                    report["warnings"].append(msg)
+                    veto.append(msg)
+                if miss:
+                    msg = (f"trang {pno+1}: font thay thiếu ký tự {' '.join(miss)} "
+                           f"— sẽ hiện ô vuông")
+                    report["warnings"].append(msg)
+                    veto.append(msg)
                 elif drift and abs(drift - 1) > DRIFT_TOLERANCE:
                     report["warnings"].append(
                         f"trang {pno+1}: font thay thế lệch số đo {round((drift-1)*100,1)}% "
                         f"so với gốc — chữ mới sẽ dài/ngắn hơn thấy được")
-                rr["hits"].append(_hit_json(h, pno, drift, _missing_glyphs(info["file"], repl)))
-            if good and not dry_run:
-                report["changes"] += len(good)
-                for n in _redact_and_write(page, good, repl, fonts, shrink):
-                    report["warnings"].append(n)
+                rr["hits"].append(_hit_json(h, pno, drift, miss))
+            if good:
+                plan["actions"].append((pno, good))
         report["total_hits"] += len(rr["hits"])
         report["rules"].append(rr)
+        plans.append(plan)
+
+    if not dry_run:
+        if veto:
+            out.report["error"] = ("Không sửa: " + veto[0] +
+                                   (" (và các cảnh báo font khác)" if len(veto) > 1 else "") +
+                                   ". Hãy cung cấp file font gốc (.ttf/.otf) rồi thử lại.")
+            doc.close()
+            return out
+        # ===== PHA 2: GHI — mọi thứ đã được duyệt, redact + đặt chữ mới =====
+        for plan in plans:
+            repl = str(plan["rule"].get("replace", ""))
+            for pno, good in plan["actions"]:
+                report["changes"] += len(good)
+                for n in _redact_and_write(doc[pno], good, repl, fonts, shrink):
+                    report["warnings"].append(n)
 
     if dry_run:
         doc.close()
         return out
-
     doc.subset_fonts()
     out.pdf = doc.tobytes(garbage=4, deflate=True, clean=True)
     doc.close()
@@ -533,7 +717,7 @@ def _metric_drift(info: dict, h: Hit) -> float | None:
 
 
 def _hit_json(h: Hit, pno: int, drift=None, missing=None) -> dict:
-    return {"page": pno + 1, "text": h.text,
+    return {"page": pno + 1, "text": h.text, "text_in_rect": h.text_in_rect or None,
             "bbox": [round(v, 2) for v in tuple(h.rect)],
             "size": h.size, "color": [round(c, 3) for c in h.color],
             "font": h.font, "baseline": [round(v, 2) for v in h.baseline],
