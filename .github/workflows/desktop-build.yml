@@ -30,13 +30,15 @@ jobs:
       - name: Build PyMuPDF engine (engine.exe)
         run: |
           python -m pip install --upgrade pip
-          pip install "PyMuPDF>=1.24" pyinstaller
+          pip install "PyMuPDF>=1.24" pyinstaller fonttools
           # KHÔNG dùng --noconsole: bootloader GUI-subsystem làm mất stdout pipe
           # -> handshake ENGINE_READY không tới Electron. engine.py tự ẩn cửa sổ
           # console bằng Win32 ShowWindow khi chạy frozen.
           pyinstaller --onefile --name engine --distpath . `
             --add-data "../backend/edit_text.py;." `
-            --hidden-import edit_text engine.py
+            --add-data "../backend/cid_reuse.py;." `
+            --hidden-import edit_text `
+            --hidden-import cid_reuse engine.py
           if (-not (Test-Path engine.exe)) { Write-Error "engine.exe không được tạo"; exit 1 }
         shell: pwsh
 

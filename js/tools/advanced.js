@@ -2038,14 +2038,19 @@ class PDFAdvancedTool {
     const rows = [];
     (rep.rules || []).forEach((r, i) => {
       const hits = r.hits || [];
+      const finfo = r.fonts || {};
       rows.push('<div style="font-size:0.78rem;margin-top:8px;"><strong>Ô ' + (i + 1) + ':</strong> → “' + this.escAttr(r.replace) + '” </div>');
       hits.forEach(h => {
         const ok = !h.warning;
+        const fi = finfo[h.font] || {};
+        const badge = fi.cid_reuse
+          ? '<span style="background:var(--success,#00b894);color:#fff;border-radius:6px;padding:1px 6px;font-size:0.66rem;">🅰 font gốc</span> '
+          : "";
         rows.push(
           '<div style="display:flex;gap:8px;align-items:flex-start;font-size:0.74rem;padding:6px 10px;margin-top:4px;border-radius:8px;background:var(--bg-card-solid);border:1px solid ' + (ok ? "var(--border)" : "var(--warning)") + ';">' +
             '<span>' + (h.text_in_rect || h.text ? (ok ? "✅" : "⚠️") : "⛔") + '</span><div style="flex:1;">' +
             (h.text_in_rect || h.text
-              ? '<div>Bắt được: <em>&ldquo;' + this.escAttr(h.text_in_rect || h.text) + '&rdquo;</em></div><div style="color:var(--text-muted);">' + this.escAttr(h.font || "?") + " · " + h.size + "pt · RGB " + (h.color || []).map(c => Math.round(c * 255)).join(",") + (h.room_pt ? " · chỗ trống " + h.room_pt + "pt" : "") + '</div>'
+              ? '<div>' + badge + 'Bắt được: <em>&ldquo;' + this.escAttr(h.text_in_rect || h.text) + '&rdquo;</em></div><div style="color:var(--text-muted);">' + this.escAttr(h.font || "?") + " · " + h.size + "pt · RGB " + (h.color || []).map(c => Math.round(c * 255)).join(",") + (h.room_pt ? " · chỗ trống " + h.room_pt + "pt" : "") + '</div>'
               : '<div style="color:var(--danger,#ff6b6b);">Ô trống — không có glyph nào trong ô</div>') +
             (h.warning ? '<div style="color:var(--warning);">⚠ ' + this.escAttr(h.warning) + '</div>' : "") +
             "</div></div>");

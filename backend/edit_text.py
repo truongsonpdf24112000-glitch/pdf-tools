@@ -19,6 +19,11 @@ from pathlib import Path
 
 import pymupdf as fitz
 
+try:                                  # chạy như package backend/
+    from . import cid_reuse
+except ImportError:                   # server.py/desktop chạy file rời
+    import cid_reuse
+
 # Tên font trong PDF hay có prefix subset 6 ký tự: "ABCDEF+TimesNewRomanPSMT"
 
 # Font chuẩn PDF (Base-14) không nhúng -> PyMuPDF dựng sẵn, giống hệt bản gốc.
@@ -48,6 +53,31 @@ _METRIC_TWINS = {
 
 MAX_RULES = 200          # chặn payload quá khổ từ web
 DRIFT_TOLERANCE = 0.02   # 2% số đo -> coi như lệch font, phải cảnh báo
+
+# ---------------------------------------------------------------- CID-reuse
+# In chữ mới bằng CHÍNH font subset nhúng trong tài liệu (đọc bảng ToUnicode,
+# đảo unicode->mã glyph) và DỰNG LẠI nguyên văn cấu trúc toán tử vẽ chữ gốc
+# (Tf/Tr/matrix của block trong content stream) — chỉ đổi mã glyph. Nhờ vậy:
+#  - không cần file font trên máy (font thương mại Gilroy/Century... vẫn in lại
+#    được nét thật, cả tiếng Việt có dấu nếu tài liệu từng in ký tự đó);
+#  - idempotent thật sự 0 pixel (kể cả file AI/PS đặt glyph bằng ma trận kéo
+#    giãn bất đẳng hướng — rawdict chỉ trả size quy về đều nên dựng lại bị
+#    lệch độ đậm ~33%);
+#  - chữ mới phải ĐẶT TRƯỚC khi redact (đẩy ra ngoài trang bằng sentinel cm,
+#    redact xong mới dời về) — nếu không redact thấy font không còn glyph nào
+#    dùng và xóa tài nguyên, hoặc ghi sau redact thì toán tử bị clean mất.
+_SENTINEL = "1 0 0 1 0 -99999 cm"
+_SENT_BACK = "1 0 0 1 0 0 cm"
+_BLOCK_RE = re.compile(r"BT[\s\S]*?ET")
+_GOP = re.compile(
+    r"/(?P<res>\w+) (?P<tf>[\d.]+) Tf (?:(?P<tr>\d+) Tr )?"
+    r"(?P<a>[-\d.eE]+) (?P<b>[-\d.eE]+) (?P<c>[-\d.eE]+) (?P<d>[-\d.eE]+) "
+    r"(?P<e>[-\d.eE]+) (?P<f>[-\d.eE]+) Tm <(?P<hex>[0-9A-Fa-f]+)> ?Tj")
+_RUN = re.compile(
+    r"BT\s*(?:(/(\w+)\s+([\d.]+)\s+Tf)\s*)?"
+    r"(?P<tm>(?:[-\d.eE]+\s+){5}[-\d.eE]+)\s+Tm\s*"
+    r"(?:(/(\w+)\s+([\d.]+)\s+Tf)\s*)?"
+    r"\[?<(?P<hex>[0-9A-Fa-f]+)>\]?\s*(?:TJ|Tj)\s*ET")
 
 
 def _norm(name: str) -> str:
@@ -102,6 +132,8 @@ class Hit:
     warning: str = ""
     fragments: list = field(default_factory=list)   # mỗi phần = 1 dòng khớp
     text_in_rect: str = ""                          # rect mode: nội dung ô bắt được
+    cid_plan: list = field(default_factory=list)    # vá-in-place CID: [(cid, frag_text)]
+    cid_miss: list = field(default_factory=list)    # ký tự font gốc chưa từng in
 
 
 @dataclass
@@ -502,6 +534,50 @@ def _page_is_heavy(doc) -> bool:
         return False
 
 
+def _plan_cid(doc, page, h: Hit, repl: str) -> bool:
+    """CHÂN THÀNH 1: thử kế hoạch vá-in-place CID cho hit. True nếu MỌI fragment
+    của hit dựng lại được bằng font gốc và chữ thay đủ glyph.
+    PLAN (dry) và ghi (commit) phải quét stream 2 lần riêng — sau khi ghi frag
+    đầu, offset các lệnh sau thay đổi."""
+    if h.fragments:
+        frags = [f for f in h.fragments if f["text"].strip()]
+    else:
+        frags = [{"text": h.text, "font": h.font}]
+    if not frags or any(not f.get("text", "").strip() for f in frags):
+        return False
+    plans, ops_by_page = [], None
+    for f in frags:
+        ft = f["text"].strip()
+        if ft == repl.strip():
+            plans.append((None, ft))          # NOOP: để nguyên, không đụng stream
+            continue
+        cid = cid_reuse.font_cid_map(doc, page, f["font"])
+        if cid is None:
+            return False
+        miss = cid_reuse.missing_chars(cid, repl)
+        if miss:
+            h.cid_miss = miss
+            return False
+        ok, _note = cid_reuse.patch_in_place(doc, page, cid, ft, repl, dry=True)
+        if not ok:
+            return False
+        plans.append((cid, ft))
+    h.cid_plan = plans
+    return True
+
+
+def _apply_cid(doc, page, h: Hit, repl: str) -> bool:
+    """CHÂN THÀNH 2: ghi thật các vá CID của hit. Mỗi lần ghi làm đổi offset
+    -> patch_in_place tự quét lại stream từ đầu. Fragment NOOP (cid=None): bỏ."""
+    for cid, ftext in h.cid_plan:
+        if cid is None:
+            continue
+        ok, note = cid_reuse.patch_in_place(doc, page, cid, ftext, repl)
+        if not ok:
+            return False
+    return True
+
+
 def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
                    shrink: bool = True, dry_run: bool = False,
                    fast: "bool | str" = "auto") -> EditResult:
@@ -553,8 +629,12 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
             if want_pno is not None and pno != want_pno:
                 continue
             page = doc[pno]
-            if getattr(edit_pdf_bytes, "_cmap_key", None) != (id(doc), pno):
-                edit_pdf_bytes._cmap_key = (id(doc), pno)
+            # So sánh BẰNG ĐỐI TƯỢNG, không chỉ id(): doc cũ bị GC thì id có thể
+            # bị doc mới dùng lại -> cmap stale, hits biến mất (flaky test thật).
+            if (getattr(edit_pdf_bytes, "_cmap_doc", None) is not doc
+                    or getattr(edit_pdf_bytes, "_cmap_pno", None) != pno):
+                edit_pdf_bytes._cmap_doc = doc
+                edit_pdf_bytes._cmap_pno = pno
                 edit_pdf_bytes._cmap = _CharMap(page, fast=fast_mode)
             cmap = edit_pdf_bytes._cmap
             if rect_arr:
@@ -590,7 +670,20 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
                     rr["hits"].append(_hit_json(h, pno))
                     continue
                 good.append(h)
-                if h.font not in fonts:
+                # --- ĐƯỜNG ƯU TIÊN 1: CID-reuse — in lại bằng CHÍNH font gốc
+                # của tài liệu, không cần file font trên máy ---
+                if not rule.get("font_file") and _plan_cid(doc, page, h, repl):
+                    info = {"file": None, "builtin": None, "ok": True,
+                            "cid_reuse": True,
+                            "note": "in lại bằng chính font gốc của tài liệu",
+                            "metric_drift": None, "missing_glyphs": []}
+                    fonts[h.font] = info
+                    rr["fonts"][h.font] = dict(info)
+                    rr["hits"].append(_hit_json(h, pno))
+                    continue
+                if h.font not in fonts or fonts[h.font].get("cid_reuse"):
+                    # hit khác cùng font nhưng không đi CID được -> phải có
+                    # thông số font máy thật (đừng dùng info CID file=None)
                     fonts[h.font] = resolve_font(h.font, repl, rule.get("font_file"))
                 info = fonts[h.font]
                 miss = _missing_glyphs(info["file"], repl)
@@ -598,7 +691,9 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
                 rr["fonts"][h.font] = {**{k: info[k] for k in ("file", "builtin", "ok", "note")},
                                        "metric_drift": drift, "missing_glyphs": miss}
                 if not info["ok"]:
-                    msg = f"trang {pno+1}: {info['note']}"
+                    extra = (f" (font gốc chưa từng in: {' '.join(h.cid_miss)})"
+                             if h.cid_miss else "")
+                    msg = f"trang {pno+1}: {info['note']}{extra}"
                     report["warnings"].append(msg)
                     veto.append(msg)
                 if miss:
@@ -629,7 +724,7 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
             repl = str(plan["rule"].get("replace", ""))
             for pno, good in plan["actions"]:
                 report["changes"] += len(good)
-                for n in _redact_and_write(doc[pno], good, repl, fonts, shrink):
+                for n in _redact_and_write(doc, doc[pno], good, repl, fonts, shrink):
                     report["warnings"].append(n)
 
     if dry_run:
@@ -641,10 +736,21 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
     return out
 
 
-def _redact_and_write(page, hits: list, replace: str, fonts: dict, shrink: bool) -> list:
+def _redact_and_write(doc, page, hits: list, replace: str, fonts: dict, shrink: bool) -> list:
     notes = []
+    todo = []
     for h in hits:
-        # redact MỌI dòng của cụm khớp (hit đa dòng có fragments từng dòng)
+        # Vá CID đã vẽ lại chữ NGAY TRONG stream của fragment -> fragment đó
+        # không được redact (xóa là mất chữ mới). NOOP cũng phải để nguyên.
+        if h.cid_plan:
+            if _apply_cid(doc, page, h, replace):
+                continue                        # xong — không redact, không ghi gì
+            notes.append(f"trang {page.number+1}: font gốc không ghi lại được khi "
+                         f"thực thi — rơi về redact + font thay thế")
+        todo.append(h)
+    hits = todo
+    for h in hits:
+        # redact MỌI dòng của cụm khớp còn lại (hit đa dòng có fragments từng dòng)
         for fr in (h.fragments or [{"rect": h.rect}]):
             page.add_redact_annot(fr["rect"])
     # text=PDF_REDACT_TEXT_REMOVE (0) mới là XÓA chữ. Các hằng REMOVE_INVISIBLE(=2)/NONE

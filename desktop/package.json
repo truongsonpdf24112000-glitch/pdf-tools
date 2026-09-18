@@ -61,6 +61,10 @@
         "to": "edit_text.py"
       },
       {
+        "from": "../backend/cid_reuse.py",
+        "to": "cid_reuse.py"
+      },
+      {
         "from": "engine.exe",
         "to": "engine.exe"
       }
