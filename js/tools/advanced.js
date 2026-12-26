@@ -86,13 +86,11 @@ class PDFAdvancedTool {
     // extract-img
     // (uses shared state + backendUrl)
     // edit-text
-    this.etBoxes = {};          // {pageIdx: [{x,y,w,h} canvas px]}
-    this.etRep = {};            // {idxÔ: chữ thay}
+    this.etBoxes = {};          // {pageIdx: [{x,y,w,h, rep, found} canvas px]}
     this.etPage = 0;
     this.etScalePx = 1.5;
     this.etPreview = null;      // báo cáo từ /edit-text/preview
     this.etResultBytes = null;
-    this.etFound = null;
     this.etEndpoint = undefined; // undefined = chưa kiểm tra | null = không có engine/backend
     // sign
     this.signImage = null;       // Uint8Array of signature image
@@ -267,6 +265,9 @@ class PDFAdvancedTool {
       const scale = pageCount > 50 ? 0.2 : 0.35;
       const pages = await PDFEngine.renderThumbnails(pdfjsDoc, scale);
 
+      PDFEngine.releaseThumbnails(this.pages);
+      try { this.pdfjsDoc?.destroy(); } catch { /* noop */ }
+      this._etReset();
       this.pdfDoc = pdfDoc;
       this.pdfjsDoc = pdfjsDoc;
       this.bytes = bytes;
@@ -348,6 +349,15 @@ class PDFAdvancedTool {
     }
   }
 
+  _etReset() {
+    this._etGen = (this._etGen || 0) + 1;    // bỏ phản hồi đang bay của file cũ
+    this.etBoxes = {};
+    this.etPage = 0;
+    this.etPreview = null;
+    this.etResultBytes = null;
+    this.etEndpoint = undefined;
+  }
+
   // ═══════════════════════════════════════════════════════════════
   // RESET FILE — Xóa file, bắt đầu lại từ đầu (v6.0.8)
   // ═══════════════════════════════════════════════════════════════
@@ -379,13 +389,7 @@ class PDFAdvancedTool {
     this.signImage = null;
     this.signPlacements = [];
     this.signActivePage = 0;
-    this.etBoxes = {};
-    this.etRep = {};
-    this.etPage = 0;
-    this.etPreview = null;
-    this.etResultBytes = null;
-    this.etFound = null;
-    this.etEndpoint = undefined;
+    this._etReset();
 
     hideLoading();
     const results = document.getElementById("results-area");
@@ -761,6 +765,29 @@ class PDFAdvancedTool {
   // 5. FLATTEN MODE
   // ═══════════════════════════════════════════════════════════════
 
+  // Hủy lần vẽ trước: pdf.js không cho 2 render chung canvas -> hiện sai trang
+  async _renderExclusive(page, canvas, viewport) {
+    const prev = canvas._task;
+    if (prev) { prev.cancel(); await prev.promise.catch(() => {}); }
+    canvas.width = viewport.width; canvas.height = viewport.height;
+    canvas.style.cssText += ";display:block;max-width:100%;height:auto;";
+    canvas._task = page.render({ canvasContext: canvas.getContext("2d"), viewport });
+    try { await canvas._task.promise; return true; }
+    catch (e) { if (e?.name === "RenderingCancelledException") return false; throw e; }
+  }
+
+  // chuột (px CSS) -> px canvas; ô hiển thị theo % nên đúng khi canvas bị co
+  _canvasPoint(canvas, e) {
+    const r = canvas.getBoundingClientRect();
+    return [(e.clientX - r.left) * canvas.width / r.width, (e.clientY - r.top) * canvas.height / r.height];
+  }
+
+  _boxCss(canvas, x, y, w, h) {
+    const px = (v, t) => (100 * v / t) + "%";
+    return "position:absolute;left:" + px(x, canvas.width) + ";top:" + px(y, canvas.height) +
+      ";width:" + px(w, canvas.width) + ";height:" + px(h, canvas.height) + ";";
+  }
+
   renderFlattenMode(results) {
     results.innerHTML =
       "<div class=\"convert-card\" style=\"max-width:600px;\">" +
@@ -813,13 +840,15 @@ class PDFAdvancedTool {
           const dataUrl = c.toDataURL("image/jpeg", 0.9);
           const jpgBytes = Uint8Array.from(atob(dataUrl.split(",")[1]), x => x.charCodeAt(0));
           const img = await newDoc.embedJpg(jpgBytes);
-          const p = newDoc.addPage([vp.width, vp.height]);
-          p.drawImage(img, { x: 0, y: 0, width: vp.width, height: vp.height });
+          const w = vp.width / scale, h = vp.height / scale;
+          const p = newDoc.addPage([w, h]);
+          p.drawImage(img, { x: 0, y: 0, width: w, height: h });
         }
         const out = await newDoc.save();
         PDFEngine.download(out, fileName.replace(/\.pdf$/i, "_flattened.pdf"));
       } else {
         const doc = await PDFLib.PDFDocument.load(bytes);
+        if (document.getElementById("flatten-forms").checked) doc.getForm().flatten();
         const newDoc = await PDFLib.PDFDocument.create();
         const indices = Array.from({ length: pageCount }, (_, i) => i);
         const copied = await newDoc.copyPages(doc, indices);
@@ -855,7 +884,7 @@ class PDFAdvancedTool {
       "</div>" +
       "<div id=\"redact-canvas-container\" style=\"position:relative;display:inline-block;cursor:crosshair;border:1px solid var(--border);border-radius:8px;overflow:hidden;max-width:100%;\">" +
         "<canvas id=\"redact-canvas\"></canvas>" +
-        "<div id=\"redact-overlay\" style=\"position:absolute;top:0;left:0;pointer-events:none;\"></div>" +
+        "<div id=\"redact-overlay\" style=\"position:absolute;inset:0;pointer-events:none;\"></div>" +
       "</div>" +
       "<p style=\"font-size:0.75rem;color:var(--text-danger);margin-top:8px;\">⚠️ Redact là vĩnh viễn — file tải về sẽ bị che vĩnh viễn, không thể phục hồi</p>";
 
@@ -870,9 +899,7 @@ class PDFAdvancedTool {
     const vp = page.getViewport({ scale: 1.5 });
     const canvas = document.getElementById("redact-canvas");
     if (!canvas) return;
-    canvas.width = vp.width; canvas.height = vp.height;
-    const ctx = canvas.getContext("2d");
-    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    if (this.activePage !== pageIdx || !(await this._renderExclusive(page, canvas, vp))) return;
     this.redactDrawOverlay();
     const info = document.getElementById("page-info");
     if (info) info.textContent = "Trang " + (pageIdx + 1) + " / " + this.pageCount;
@@ -886,7 +913,7 @@ class PDFAdvancedTool {
     const rects = this.redactions[this.activePage] || [];
     rects.forEach(rect => {
       const div = document.createElement("div");
-      div.style.cssText = "position:absolute;left:" + rect.x + "px;top:" + rect.y + "px;width:" + rect.width + "px;height:" + rect.height + "px;background:rgba(0,0,0,0.7);border:2px solid var(--danger);";
+      div.style.cssText = this._boxCss(document.getElementById("redact-canvas"), rect.x, rect.y, rect.width, rect.height) + "background:rgba(0,0,0,0.7);border:2px solid var(--danger);";
       overlay.appendChild(div);
     });
   }
@@ -902,30 +929,23 @@ class PDFAdvancedTool {
 
     canvas.addEventListener("mousedown", e => {
       this.isDrawing = true;
-      const rect = canvas.getBoundingClientRect();
-      startX = e.clientX - rect.left;
-      startY = e.clientY - rect.top;
+      [startX, startY] = this._canvasPoint(canvas, e);
       drawRect = document.createElement("div");
-      drawRect.style.cssText = "position:absolute;left:" + startX + "px;top:" + startY + "px;width:0;height:0;background:rgba(0,0,0,0.5);border:2px dashed #fff;pointer-events:none;";
+      drawRect.style.cssText = this._boxCss(canvas, startX, startY, 0, 0) + "background:rgba(0,0,0,0.5);border:2px dashed #fff;pointer-events:none;";
       const overlay = document.getElementById("redact-overlay");
       if (overlay) overlay.appendChild(drawRect);
     });
 
     canvas.addEventListener("mousemove", e => {
       if (!this.isDrawing || !drawRect) return;
-      const rect = canvas.getBoundingClientRect();
-      const x = e.clientX - rect.left, y = e.clientY - rect.top;
-      drawRect.style.left = Math.min(startX, x) + "px";
-      drawRect.style.top = Math.min(startY, y) + "px";
-      drawRect.style.width = Math.abs(x - startX) + "px";
-      drawRect.style.height = Math.abs(y - startY) + "px";
+      const [x, y] = this._canvasPoint(canvas, e);
+      drawRect.style.cssText += this._boxCss(canvas, Math.min(startX, x), Math.min(startY, y), Math.abs(x - startX), Math.abs(y - startY));
     });
 
     canvas.addEventListener("mouseup", e => {
       if (!this.isDrawing) return;
       this.isDrawing = false;
-      const rect = canvas.getBoundingClientRect();
-      const x = e.clientX - rect.left, y = e.clientY - rect.top;
+      const [x, y] = this._canvasPoint(canvas, e);
       const rx = Math.min(startX, x), ry = Math.min(startY, y);
       const rw = Math.abs(x - startX), rh = Math.abs(y - startY);
       if (rw > 5 && rh > 5) {
@@ -991,8 +1011,9 @@ class PDFAdvancedTool {
         const dataUrl = canvas.toDataURL("image/jpeg", 0.9);
         const jpgBytes = Uint8Array.from(atob(dataUrl.split(",")[1]), c => c.charCodeAt(0));
         const img = await newDoc.embedJpg(jpgBytes);
-        const p = newDoc.addPage([vp.width, vp.height]);
-        p.drawImage(img, { x: 0, y: 0, width: vp.width, height: vp.height });
+        const w = vp.width / scale, h = vp.height / scale;   // giữ khổ trang gốc
+        const p = newDoc.addPage([w, h]);
+        p.drawImage(img, { x: 0, y: 0, width: w, height: h });
       }
       const out = await newDoc.save();
       PDFEngine.download(out, this.fileName.replace(/\.pdf$/i, "_redacted.pdf"));
@@ -1759,7 +1780,7 @@ class PDFAdvancedTool {
       '<div id="et-canvas-wrap" style="position:relative;display:flex;justify-content:center;">' +
         '<div id="et-stage" style="position:relative;cursor:crosshair;border:1px solid var(--border);border-radius:8px;overflow:hidden;max-width:100%;">' +
           '<canvas id="et-canvas"></canvas>' +
-          '<div id="et-overlay" style="position:absolute;top:0;left:0;pointer-events:none;"></div>' +
+          '<div id="et-overlay" style="position:absolute;inset:0;pointer-events:none;"></div>' +
         '</div>' +
       '</div>' +
       '<div id="et-boxlist" style="margin-top:14px;display:flex;flex-direction:column;gap:10px;"></div>' +
@@ -1785,10 +1806,10 @@ class PDFAdvancedTool {
     document.getElementById("et-next")?.addEventListener("click", () => this.etLoadPage((this.etPage||0)+1));
     document.getElementById("et-undo").addEventListener("click", () => {
       const arr = this.etBoxes[this.etPage||0] || [];
-      arr.pop(); this.etRedrawOverlay(); this._etRenderBoxList(); this._etUpdateCount();
+      arr.pop(); this._etDirty(); this.etRedrawOverlay(); this._etRenderBoxList(); this._etUpdateCount();
     });
     document.getElementById("et-clear").addEventListener("click", () => {
-      this.etBoxes = {}; this.etResults = null;
+      this.etBoxes = {}; this._etDirty();
       this.etRedrawOverlay(); this._etRenderBoxList(); this._etUpdateCount();
     });
     document.getElementById("et-preview").addEventListener("click", () => this.etRun(false));
@@ -1802,14 +1823,12 @@ class PDFAdvancedTool {
     const vp = page.getViewport({ scale: this.etScalePx || 1.5 });
     const canvas = document.getElementById("et-canvas");
     if (!canvas) return;
-    canvas.width = vp.width; canvas.height = vp.height;
-    canvas.style.display = "block";
-    const ctx = canvas.getContext("2d");
-    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    if (this.etPage !== pageIdx || !(await this._renderExclusive(page, canvas, vp))) return;
     const info = document.getElementById("et-page-info");
     if (info) info.textContent = "Trang " + (pageIdx + 1) + " / " + this.pageCount;
-    document.getElementById("et-prev")?.setAttribute("disabled", pageIdx <= 0 ? "" : null);
-    document.getElementById("et-next")?.setAttribute("disabled", pageIdx >= this.pageCount - 1 ? "" : null);
+    const prevBtn = document.getElementById("et-prev"), nextBtn = document.getElementById("et-next");
+    if (prevBtn) prevBtn.disabled = pageIdx <= 0;
+    if (nextBtn) nextBtn.disabled = pageIdx >= this.pageCount - 1;
     this.etRedrawOverlay();
     this._etUpdateCount();
   }
@@ -1820,43 +1839,45 @@ class PDFAdvancedTool {
     let startX, startY, ghost, drawing = false;
     canvas.addEventListener("mousedown", e => {
       drawing = true;
-      const r = canvas.getBoundingClientRect();
-      startX = e.clientX - r.left; startY = e.clientY - r.top;
+      [startX, startY] = this._canvasPoint(canvas, e);
       ghost = document.createElement("div");
-      ghost.style.cssText = "position:absolute;left:" + startX + "px;top:" + startY + "px;width:0;height:0;border:2px dashed var(--accent-primary,#ffb26b);background:rgba(255,178,107,0.12);pointer-events:none;";
+      ghost.style.cssText = this._boxCss(canvas, startX, startY, 0, 0) + "border:2px dashed var(--accent-primary,#ffb26b);background:rgba(255,178,107,0.12);pointer-events:none;";
       document.getElementById("et-overlay").appendChild(ghost);
     });
     canvas.addEventListener("mousemove", e => {
       if (!drawing || !ghost) return;
-      const r = canvas.getBoundingClientRect();
-      const x = e.clientX - r.left, y = e.clientY - r.top;
-      ghost.style.left = Math.min(startX, x) + "px";
-      ghost.style.top = Math.min(startY, y) + "px";
-      ghost.style.width = Math.abs(x - startX) + "px";
-      ghost.style.height = Math.abs(y - startY) + "px";
+      const [x, y] = this._canvasPoint(canvas, e);
+      ghost.style.cssText += this._boxCss(canvas, Math.min(startX, x), Math.min(startY, y), Math.abs(x - startX), Math.abs(y - startY));
     });
     canvas.addEventListener("mouseup", e => {
       if (!drawing) return;
       drawing = false;
-      const r = canvas.getBoundingClientRect();
-      const x = e.clientX - r.left, y = e.clientY - r.top;
+      const [x, y] = this._canvasPoint(canvas, e);
       const w = Math.abs(x - startX), h = Math.abs(y - startY);
       if (ghost) ghost.remove();
       if (w > 6 && h > 6) {
         const pg = this.etPage || 0;
         if (!this.etBoxes[pg]) this.etBoxes[pg] = [];
         this.etBoxes[pg].push({ x: Math.min(startX, x), y: Math.min(startY, y), w, h });
-        this.etResults = null;
+        this._etDirty();
         this.etRedrawOverlay(); this._etRenderBoxList(); this._etUpdateCount();
       }
     });
+  }
+
+  _etDirty() {            // ô thay đổi -> báo cáo/kết quả cũ hết hiệu lực
+    this._etGen = (this._etGen || 0) + 1;
+    this.etPreview = null; this.etResultBytes = null;
+    Object.values(this.etBoxes || {}).flat().forEach(b => delete b.found);
+    const rep = document.getElementById("et-report");
+    if (rep) rep.innerHTML = "";
   }
 
   _etCanvasRects() {
     // gom mọi ô của mọi trang -> list kèm chỉ số trang (để đánh số & xóa)
     const out = [];
     Object.keys(this.etBoxes || {}).forEach(pg => {
-      this.etBoxes[pg].forEach((b, i) => out.push({ page: +pg, idx: i, ...b }));
+      this.etBoxes[pg].forEach((b, i) => out.push({ page: +pg, idx: i, ...b, box: b }));
     });
     return out;
   }
@@ -1868,7 +1889,7 @@ class PDFAdvancedTool {
     const pg = this.etPage || 0;
     (this.etBoxes[pg] || []).forEach((b, i) => {
       const div = document.createElement("div");
-      div.style.cssText = "position:absolute;left:" + b.x + "px;top:" + b.y + "px;width:" + b.w + "px;height:" + b.h + "px;border:2px solid var(--accent-primary,#ffb26b);background:rgba(255,178,107,0.15);border-radius:3px;";
+      div.style.cssText = this._boxCss(document.getElementById("et-canvas"), b.x, b.y, b.w, b.h) + "border:2px solid var(--accent-primary,#ffb26b);background:rgba(255,178,107,0.15);border-radius:3px;";
       div.innerHTML = "<span style=\"position:absolute;top:-9px;left:-2px;font-size:0.65rem;background:var(--accent-primary,#ffb26b);color:#111;border-radius:8px;padding:0 5px;font-weight:700;\">" +
         (this._etGlobalIndex(pg, i)) + "</span>";
       overlay.appendChild(div);
@@ -1899,7 +1920,7 @@ class PDFAdvancedTool {
     }
     const s = this.etScalePx || 1.5;
     box.innerHTML = rects.map((r, k) => {
-      const found = this.etFound && this.etFound[k];
+      const found = r.found;
       const txt = found ? this.escAttr(found.text_in_rect || found.text || "") : "";
       const style = found ? (" · " + this.escAttr((found.font || "").replace(/^[A-Z]{6}\+/, "")) + " " + found.size + "pt") : "";
       const warn = found && found.warning ? '<div style="font-size:0.68rem;color:var(--warning);">⚠️ ' + this.escAttr(found.warning) + "</div>" : "";
@@ -1916,13 +1937,10 @@ class PDFAdvancedTool {
     }).join("");
     box.querySelectorAll(".et-rep").forEach(inp => {
       inp.addEventListener("input", e => {
-        const k = Number(e.target.dataset.k);
-        const r = this._etCanvasRects()[k];
-        if (!r) return;
-        if (!this.etRep) this.etRep = {};
-        this.etRep[k] = e.target.value;
+        const r = this._etCanvasRects()[Number(e.target.dataset.k)];
+        if (r) r.box.rep = e.target.value;
       });
-      if (this.etRep && this.etRep[Number(inp.dataset.k)]) inp.value = this.etRep[Number(inp.dataset.k)];
+      inp.value = rects[Number(inp.dataset.k)].rep || "";
     });
     box.querySelectorAll(".et-del").forEach(b => {
       b.addEventListener("click", e => {
@@ -1931,7 +1949,7 @@ class PDFAdvancedTool {
         if (!r) return;
         this.etBoxes[r.page].splice(r.idx, 1);
         if (!this.etBoxes[r.page].length) delete this.etBoxes[r.page];
-        this.etResults = null; this.etFound = null;
+        this._etDirty();
         this.etRedrawOverlay(); this._etRenderBoxList(); this._etUpdateCount();
       });
     });
@@ -1941,10 +1959,9 @@ class PDFAdvancedTool {
     const s = this.etScalePx || 1.5;
     const rects = this._etCanvasRects();
     if (!rects.length) { showToast("Kéo ít nhất 1 ô quanh chữ cần thay trước đã.", "error"); return null; }
-    this.etRep = this.etRep || {};
     const rules = [];
     for (let k = 0; k < rects.length; k++) {
-      const repl = (this.etRep[k] || "").trim();
+      const repl = (rects[k].rep || "").trim();
       if (!repl && apply) { showToast("Nhập chữ thay thế cho ô " + (k + 1) + " (hoặc xóa ô đó).", "error"); return null; }
       if (repl.length > 2000) { showToast("Chữ thay quá dài — sửa từng đoạn ngắn.", "error"); return null; }
       const r = rects[k];
@@ -1961,6 +1978,8 @@ class PDFAdvancedTool {
     if (!ep) { showToast("Engine/backend chưa sẵn sàng.", "error"); return; }
     const rules = this._etBuildPayload(apply);
     if (!rules) return;
+    const sent = this._etCanvasRects().map(r => r.box);
+    const gen = this._etGen = (this._etGen || 0) + 1;
 
     const btn = document.getElementById(apply ? "et-apply" : "et-preview");
     const other = document.getElementById(apply ? "et-preview" : "et-apply");
@@ -1981,8 +2000,9 @@ class PDFAdvancedTool {
       if (!resp.ok) {
         let data = {};
         try { data = await resp.json(); } catch {}
+        if (gen !== this._etGen) return;
         // 422 veto / 400: engine từ chối — HIỆN BÁO CÁO để người dùng hiểu vì sao
-        if (data.rules) { this.etPreview = data; this._mapFound(data); }
+        if (data.rules) { this.etPreview = data; this._mapFound(data, sent); }
         if (resp.status === 422) {
           this._etRenderReport();
           showToast(data.error || "Engine từ chối sửa (xem cảnh báo).", "error");
@@ -1992,15 +2012,17 @@ class PDFAdvancedTool {
       }
 
       if (apply) {
-        const blob = await resp.blob();
-        this.etResultBytes = new Uint8Array(await blob.arrayBuffer());
+        const out = new Uint8Array(await resp.arrayBuffer());
+        if (gen !== this._etGen) return;
+        this.etResultBytes = out;
         PDFEngine.download(this.etResultBytes, (this.fileName || "doc").replace(/\.pdf$/i, "") + "_da_sua.pdf");
         showToast("Đã sửa xong — file đang tải về. MỞ LẠI file gốc cạnh file mới để so.", "success");
       } else {
         const data = await resp.json();
+        if (gen !== this._etGen) return;
         this.etPreview = data;
         this.etResultBytes = null;
-        this._mapFound(data);
+        this._mapFound(data, sent);
         const n = data.total_hits ?? 0;
         showToast(n ? `Quét ${rules.length} ô: thấy ${n} cụm chữ. Kiểm tra ô nào bắt đúng chưa rồi bấm Sửa.`
                     : "Không ô nào chụp trúng chữ — kéo lại ô phủ thân chữ.", n ? "success" : "error");
@@ -2019,14 +2041,10 @@ class PDFAdvancedTool {
     }
   }
 
-  _mapFound(rep) {
-    // khớp từng ô đã vẽ với hit trả về (thứ tự rules = thứ tự ô)
-    const found = [];
-    this.etFound = found;
+  _mapFound(rep, boxes) {
+    // thứ tự rules = thứ tự ô lúc gửi
     (rep.rules || []).forEach((r, i) => {
-      const hits = r.hits || [];
-      if (!hits.length) found[i] = { nothing: true };
-      else found[i] = hits[0];
+      if (boxes[i]) boxes[i].found = (r.hits || [])[0] || { nothing: true };
     });
   }
 

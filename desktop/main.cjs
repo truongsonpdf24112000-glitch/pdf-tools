@@ -184,7 +184,12 @@ function startEngine() {
 }
 
 function stopEngine() {
-  try { if (engineProc) engineProc.kill(); } catch { /* noop */ }
+  try {
+    if (engineProc && process.platform === 'win32') {
+      // PyInstaller --onefile = 2 tiến trình; kill() chỉ diệt bootloader
+      require('child_process').spawnSync('taskkill', ['/pid', String(engineProc.pid), '/t', '/f'], { windowsHide: true });
+    } else if (engineProc) engineProc.kill();
+  } catch { /* noop */ }
   engineProc = null;
 }
 
@@ -192,7 +197,7 @@ function engineTag() {
   // Renderer KHÔNG thấy URL/token thật: mọi request đi qua app://engine/* và
   // main process thêm token + forward sang 127.0.0.1. Trang app://web là secure
   // context nên fetch thẳng http://127.0.0.1 sẽ bị Chromium chặn (mixed content).
-  const ok = !!engineInfo;
+  const ok = !!(engineInfo || engineProc);   // đang khởi động chậm vẫn là desktop
   return '<script>window.__pdfEngine=' + (ok ? JSON.stringify({ url: 'app://engine', desktop: true }) : 'null') + ';</script>';
 }
 
@@ -203,10 +208,10 @@ function injectShell(html) {
 }
 
 function serve() {
-  protocol.handle('app', async (request) => {
+  const handler = async (request) => {
     // --- app://engine/* -> forward tới engine PyMuPDF cục bộ (chỉ 127.0.0.1) ---
     let ehost = '';
-    try { ehost = new URL(request.url).hostname.toLowerCase(); } catch {}
+    try { const u = new URL(request.url); if (u.protocol === 'app:') ehost = u.hostname.toLowerCase(); } catch {}
     if (ehost === 'engine') {
       if (!engineInfo) return new Response(JSON.stringify({ error: 'Engine đang khởi động, thử lại sau giây nữa.' }),
         { status: 503, headers: { 'Content-Type': 'application/json' } });
@@ -266,7 +271,11 @@ function serve() {
     } catch {
       return new Response('Not found', { status: 404 });
     }
-  });
+  };
+  protocol.handle('app', handler);
+  // CDN trong index.html là https:// — không chặn scheme này thì vendor/fonts
+  // không bao giờ được dùng và bản "offline" vẫn tải từ mạng.
+  protocol.handle('https', handler);
 }
 
 function buildMenu(win) {

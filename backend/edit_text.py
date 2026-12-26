@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import threading
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -134,6 +135,7 @@ class Hit:
     text_in_rect: str = ""                          # rect mode: nội dung ô bắt được
     cid_plan: list = field(default_factory=list)    # vá-in-place CID: [(cid, frag_text)]
     cid_miss: list = field(default_factory=list)    # ký tự font gốc chưa từng in
+    font_info: dict = field(default_factory=dict)   # font thay đã duyệt cho RIÊNG hit này
 
 
 @dataclass
@@ -152,6 +154,19 @@ def _norm_char(c: str) -> str:
     người dùng là NFC — so trực tiếp thì vĩnh viễn không khớp.
     """
     return unicodedata.normalize("NFKD", c).casefold()
+
+
+def _canon(hay: list, src: list) -> None:
+    """Sắp dấu tổ hợp theo combining class (NFD chuẩn) dù chúng nằm ở nhiều glyph."""
+    i = 0
+    while i < len(hay):
+        j = i
+        while j < len(hay) and unicodedata.combining(hay[j]):
+            j += 1
+        if j - i > 1:
+            order = sorted(range(i, j), key=lambda k: unicodedata.combining(hay[k]))
+            hay[i:j], src[i:j] = [hay[k] for k in order], [src[k] for k in order]
+        i = max(j, i + 1)
 
 
 class _CharMap:
@@ -225,7 +240,8 @@ class _CharMap:
                                       "ox": ch["origin"][0], "oy": ch["origin"][1],
                                       "font": span["font"], "size": round(span["size"], 3),
                                       "color": _int_to_rgb(span["color"]),
-                                      "flags": span.get("flags", 0)})
+                                      "flags": span.get("flags", 0),
+                                      "dir": line.get("dir", (1, 0))})
                 if not chars:
                     continue
                 li = len(self.lines)
@@ -244,6 +260,8 @@ class _CharMap:
                 if not hyphen:
                     self.hay.append(" "); self.hay_src.append(None)
                     # (dấu cách nối dòng KHÔNG vào bản squish)
+        _canon(self.hay, self.hay_src)
+        _canon(self.hay_sq, self.hay_sq_src)
 
     def _ranges(self, needle_norm: str, hay: str, src: list):
         out, start = [], 0
@@ -256,7 +274,7 @@ class _CharMap:
 
     def matches(self, needle: str) -> list[dict]:
         """Mọi vị trí khớp: [{'groups': [(li,[ci...]),...], 'squish': bool}]."""
-        nn = "".join(_norm_char(c) for c in needle)
+        nn = _norm_char(needle)
         nn = re.sub(r"\s+", " ", nn).strip()
         if not nn:
             return []
@@ -284,7 +302,7 @@ class _CharMap:
             li, ci = src
             if li not in groups:
                 groups[li] = []; order.append(li)
-            if not groups[li] or groups[li][-1] != ci:
+            if ci not in groups[li]:
                 groups[li].append(ci)
         # chỉ nhận chuỗi dòng LIỀN KỀ nhau (vắt dòng thật) — không nhảy qua
         # ô bảng/khoảng trắng lớn giữa các block xa nhau
@@ -318,11 +336,14 @@ class _CharMap:
                          "baseline": (ch["ox"], ch["oy"]), "font": ch["font"],
                          "size": ch["size"], "color": ch["color"],
                          "flags": ch["flags"], "line": li, "text": "",
-                         "chs": [ch]}
+                         "chs": [ch], "tilted": False}
                     by_key[key] = b
                 else:
                     b["rect"] |= fitz.Rect(ch["x0"], ch["y0"], ch["x1"], ch["y1"])
                     b["chs"].append(ch)
+                dx, dy = ch["dir"]
+                if abs(dx - 1) > 0.01 or abs(dy) > 0.01:
+                    by_key[key]["tilted"] = True
         for f_ in by_key.values():
             f_["chs"].sort(key=lambda c: c["x0"])
             f_["text"] = "".join(c["c"] for c in f_.pop("chs"))
@@ -374,7 +395,9 @@ def hit_from_rect(page: fitz.Page, rect: fitz.Rect,
         cis = [ci for ci, ch in enumerate(line)
                if ch["c"].strip() and _glyph_selected(ch, rect)]
         if cis:
-            picked[li] = cis
+            sel = set(cis)
+            picked[li] = [ci for ci in range(cis[0], cis[-1] + 1)
+                          if ci in sel or not line[ci]["c"].strip()]
     if not picked:
         return []
     order = sorted(picked)
@@ -545,11 +568,14 @@ def _plan_cid(doc, page, h: Hit, repl: str) -> bool:
         frags = [{"text": h.text, "font": h.font}]
     if not frags or any(not f.get("text", "").strip() for f in frags):
         return False
-    plans, ops_by_page = [], None
+    if len(frags) > 1:
+        return False          # vá từng mảnh sẽ lặp chữ thay ở mỗi mảnh
+    at = (fitz.Rect(frags[0].get("rect", h.rect)), frags[0].get("baseline", h.baseline))
+    plans = []
     for f in frags:
         ft = f["text"].strip()
         if ft == repl.strip():
-            plans.append((None, ft))          # NOOP: để nguyên, không đụng stream
+            plans.append((None, ft, None))          # NOOP: để nguyên, không đụng stream
             continue
         cid = cid_reuse.font_cid_map(doc, page, f["font"])
         if cid is None:
@@ -558,10 +584,10 @@ def _plan_cid(doc, page, h: Hit, repl: str) -> bool:
         if miss:
             h.cid_miss = miss
             return False
-        ok, _note = cid_reuse.patch_in_place(doc, page, cid, ft, repl, dry=True)
+        ok, _note = cid_reuse.patch_in_place(doc, page, cid, ft, repl, dry=True, at=at)
         if not ok:
             return False
-        plans.append((cid, ft))
+        plans.append((cid, ft, at))
     h.cid_plan = plans
     return True
 
@@ -569,16 +595,24 @@ def _plan_cid(doc, page, h: Hit, repl: str) -> bool:
 def _apply_cid(doc, page, h: Hit, repl: str) -> bool:
     """CHÂN THÀNH 2: ghi thật các vá CID của hit. Mỗi lần ghi làm đổi offset
     -> patch_in_place tự quét lại stream từ đầu. Fragment NOOP (cid=None): bỏ."""
-    for cid, ftext in h.cid_plan:
+    for cid, ftext, at in h.cid_plan:
         if cid is None:
             continue
-        ok, note = cid_reuse.patch_in_place(doc, page, cid, ftext, repl)
+        ok, _ = cid_reuse.patch_in_place(doc, page, cid, ftext, repl, at=at)
         if not ok:
             return False
     return True
 
 
-def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
+_MUPDF_LOCK = threading.Lock()   # PyMuPDF không an toàn đa luồng
+
+
+def edit_pdf_bytes(*args, **kwargs) -> EditResult:
+    with _MUPDF_LOCK:
+        return _edit_pdf_bytes(*args, **kwargs)
+
+
+def _edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
                    shrink: bool = True, dry_run: bool = False,
                    fast: "bool | str" = "auto") -> EditResult:
     """rules: [{"find","replace","font_file"?}] -> EditResult(pdf|None, report)."""
@@ -615,6 +649,8 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
     # sửa một nửa nguyên còn tệ hơn không sửa — người dùng không phát hiện ra).
     plans: list[dict] = []          # {rule, rr, actions:[(pno, [hits])]}
     veto: list[str] = []
+    cmaps: dict = {}                # cache theo trang, sống đúng 1 lần gọi
+    taken: dict = {}                # pno -> rect các chỗ đã có quy tắc nhận sửa
     for ridx, rule in enumerate(rules):
         find = rule.get("find") or ""
         repl = str(rule.get("replace", ""))
@@ -629,17 +665,13 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
             if want_pno is not None and pno != want_pno:
                 continue
             page = doc[pno]
-            # So sánh BẰNG ĐỐI TƯỢNG, không chỉ id(): doc cũ bị GC thì id có thể
-            # bị doc mới dùng lại -> cmap stale, hits biến mất (flaky test thật).
-            if (getattr(edit_pdf_bytes, "_cmap_doc", None) is not doc
-                    or getattr(edit_pdf_bytes, "_cmap_pno", None) != pno):
-                edit_pdf_bytes._cmap_doc = doc
-                edit_pdf_bytes._cmap_pno = pno
-                edit_pdf_bytes._cmap = _CharMap(page, fast=fast_mode)
-            cmap = edit_pdf_bytes._cmap
+            if pno not in cmaps:
+                cmaps[pno] = _CharMap(page, fast=fast_mode)
+            cmap = cmaps[pno]
             if rect_arr:
                 r_ = fitz.Rect(*rect_arr)
                 r_.x0, r_.x1 = sorted((r_.x0, r_.x1)); r_.y0, r_.y1 = sorted((r_.y0, r_.y1))
+                r_ = r_ * page.derotation_matrix   # UI gửi tọa độ trang ĐÃ xoay
                 hits = hit_from_rect(page, r_, cmap=cmap)
                 # HỢP NHẤT: 1 ô = 1 lần ghi chữ thay. Ô chụp nhiều cụm rời nhau
                 # mà không gộp thì replace bị lặp lại ở từng cụm (chữ đè chữ).
@@ -670,6 +702,19 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
                     rr["hits"].append(_hit_json(h, pno))
                     continue
                 good.append(h)
+                boxes = [fitz.Rect(f["rect"]) for f in h.fragments] or [fitz.Rect(h.rect)]
+                if any((b & t).get_area() > 0.5 * min(b.get_area(), t.get_area())
+                       for b in boxes for t in taken.get(pno, []) if not (b & t).is_empty):
+                    msg = f"trang {pno+1}: hai ô/quy tắc cùng sửa một chỗ — xóa bớt một"
+                    report["warnings"].append(msg)
+                    veto.append(msg)
+                taken.setdefault(pno, []).extend(boxes)
+                if any(f.get("tilted") for f in h.fragments):
+                    msg = f"trang {pno+1}: chữ xoay dọc/nghiêng chưa sửa được"
+                    report["warnings"].append(msg)
+                    veto.append(msg)
+                    rr["hits"].append(_hit_json(h, pno))
+                    continue
                 # --- ĐƯỜNG ƯU TIÊN 1: CID-reuse — in lại bằng CHÍNH font gốc
                 # của tài liệu, không cần file font trên máy ---
                 if not rule.get("font_file") and _plan_cid(doc, page, h, repl):
@@ -685,7 +730,7 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
                     # hit khác cùng font nhưng không đi CID được -> phải có
                     # thông số font máy thật (đừng dùng info CID file=None)
                     fonts[h.font] = resolve_font(h.font, repl, rule.get("font_file"))
-                info = fonts[h.font]
+                info = h.font_info = fonts[h.font]
                 miss = _missing_glyphs(info["file"], repl)
                 drift = _metric_drift(info, h)
                 rr["fonts"][h.font] = {**{k: info[k] for k in ("file", "builtin", "ok", "note")},
@@ -716,16 +761,27 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
         if veto:
             out.report["error"] = ("Không sửa: " + veto[0] +
                                    (" (và các cảnh báo font khác)" if len(veto) > 1 else "") +
-                                   ". Hãy cung cấp file font gốc (.ttf/.otf) rồi thử lại.")
+                                   "." + (" Hãy cung cấp file font gốc (.ttf/.otf) rồi thử lại."
+                                          if "font" in veto[0].lower() else ""))
             doc.close()
             return out
         # ===== PHA 2: GHI — mọi thứ đã được duyệt, redact + đặt chữ mới =====
-        for plan in plans:
-            repl = str(plan["rule"].get("replace", ""))
-            for pno, good in plan["actions"]:
-                report["changes"] += len(good)
-                for n in _redact_and_write(doc, doc[pno], good, repl, fonts, shrink):
-                    report["warnings"].append(n)
+        jobs = [(pno, h, str(plan["rule"].get("replace", "")))
+                for plan in plans for pno, good in plan["actions"] for h in good]
+        report["changes"] = len(jobs)
+        rest: dict = {}
+        # phải -> trái: vá chỗ bên phải trước không làm lệch chỗ bên trái
+        for pno, h, repl in sorted(jobs, key=lambda x: (x[0], -x[1].baseline[0])):
+            if not h.cid_plan:
+                rest.setdefault(pno, []).append((h, repl))
+            elif not _apply_cid(doc, doc[pno], h, repl):
+                out.report["error"] = (f"Không sửa: trang {pno+1}: không ghi lại được bằng "
+                                       f"font gốc tại '{h.text}'. Hãy sửa từng ô một.")
+                doc.close()
+                return out
+        for pno, items in rest.items():
+            report["warnings"].extend(
+                _redact_and_write(doc, doc[pno], items, fonts, shrink))
 
     if dry_run:
         doc.close()
@@ -736,19 +792,9 @@ def edit_pdf_bytes(data: bytes, rules: list, pages: str | None = None,
     return out
 
 
-def _redact_and_write(doc, page, hits: list, replace: str, fonts: dict, shrink: bool) -> list:
+def _redact_and_write(doc, page, items: list, fonts: dict, shrink: bool) -> list:
     notes = []
-    todo = []
-    for h in hits:
-        # Vá CID đã vẽ lại chữ NGAY TRONG stream của fragment -> fragment đó
-        # không được redact (xóa là mất chữ mới). NOOP cũng phải để nguyên.
-        if h.cid_plan:
-            if _apply_cid(doc, page, h, replace):
-                continue                        # xong — không redact, không ghi gì
-            notes.append(f"trang {page.number+1}: font gốc không ghi lại được khi "
-                         f"thực thi — rơi về redact + font thay thế")
-        todo.append(h)
-    hits = todo
+    hits = [h for h, _ in items]
     for h in hits:
         # redact MỌI dòng của cụm khớp còn lại (hit đa dòng có fragments từng dòng)
         for fr in (h.fragments or [{"rect": h.rect}]):
@@ -760,7 +806,7 @@ def _redact_and_write(doc, page, hits: list, replace: str, fonts: dict, shrink: 
                           graphics=fitz.PDF_REDACT_LINE_ART_NONE,
                           text=fitz.PDF_REDACT_TEXT_REMOVE)
 
-    for h in hits:
+    for h, replace in items:
         if len(h.fragments) > 1:
             notes.append(f"trang {page.number+1}: chữ gốc trải {len(h.fragments)} dòng — "
                          f"đã xóa đủ các dòng, chữ mới đặt ở dòng đầu "
@@ -771,10 +817,9 @@ def _redact_and_write(doc, page, hits: list, replace: str, fonts: dict, shrink: 
         # NGUYÊN VĂN bản gốc của file (0 pixel khác biệt, idempotent thật sự).
         text = replace
         fr0 = h.fragments[0] if len(h.fragments) == 1 else None
-        if fr0 and "".join(_norm_char(c) for c in fr0["text"]) == \
-           "".join(_norm_char(c) for c in replace):
+        if fr0 and _norm_char(fr0["text"]) == _norm_char(replace):
             text = fr0["text"]
-        info = fonts[h.font]
+        info = h.font_info
         kw = {"fontsize": h.size, "color": h.color, "render_mode": 0}
         if info["builtin"]:
             kw["fontname"] = info["builtin"]

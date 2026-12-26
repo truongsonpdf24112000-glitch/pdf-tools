@@ -224,16 +224,20 @@ export class PDFEngine {
   }
 
   /**
-   * Rotate specific pages by given angles (absolute)
+   * Rotate specific pages by given angles (relative to current /Rotate)
    */
   static async rotatePages(pdfDoc, rotations) {
     const pages = pdfDoc.getPages();
+    const original = [];
     for (const [pageIndex, angle] of rotations.entries()) {
       if (pageIndex < pages.length) {
-        pages[pageIndex].setRotation(PDFLib.degrees(angle));
+        const page = pages[pageIndex], before = page.getRotation().angle;
+        original.push([page, before]);
+        page.setRotation(PDFLib.degrees((before + angle) % 360));
       }
     }
-    return await pdfDoc.save();
+    try { return await pdfDoc.save(); }
+    finally { original.forEach(([page, a]) => page.setRotation(PDFLib.degrees(a))); }
   }
 
   /**

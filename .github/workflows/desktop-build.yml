@@ -5,6 +5,11 @@ on:
   push:
     paths:
       - 'desktop/**'
+      - 'index.html'
+      - 'js/**'
+      - 'css/**'
+      - 'backend/edit_text.py'
+      - 'backend/cid_reuse.py'
       - '.github/workflows/desktop-build.yml'
     tags:
       - 'v*'

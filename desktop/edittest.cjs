@@ -131,7 +131,7 @@ print("DONG_KHAC" if "TONG TIEN" in t.upper() else "MAT_DONG_KHAC")
     });
     await win.click('#et-preview');
     await win.waitForTimeout(1500);
-    const toast = await win.evaluate(() => document.querySelector('.toast')?.innerText || '');
+    const toast = await win.evaluate(() => [...document.querySelectorAll('.toast')].map(t => t.innerText).join(' | '));
     check('không có ô -> nhắc kéo ô, không gọi engine', /kéo.*ô|ít nhất/i.test(toast), toast.slice(0, 80));
 
     await browser.close();

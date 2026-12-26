@@ -87,7 +87,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             length = 0
         if length > MAX_BYTES:
-            self.rfile.read(min(length, 1024))      # không đọc hết 50MB vô ích
+            self.close_connection = True            # body chưa đọc: bỏ kết nối
             return self._json(413, {"error": "File quá lớn (tối đa 50MB)"})
         body = self.rfile.read(length) if length > 0 else b""
 

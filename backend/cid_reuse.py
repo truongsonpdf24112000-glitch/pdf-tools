@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections import Counter
 
 _MAT = r"[-\d.eE+]+(?:\s+[-\d.eE+]+){5}"
 _MASTER = re.compile(
@@ -265,6 +266,36 @@ def scan_glyph_ops(page) -> list:
 
 # ------------------------------------------------------------- vá tại chỗ
 
+def _glyphs(page) -> Counter:
+    return Counter((ch["c"], round(ch["origin"][0], 1), round(ch["origin"][1], 1))
+                   for b in page.get_text("rawdict", flags=3)["blocks"]
+                   for ln in b.get("lines", []) for sp in ln["spans"]
+                   for ch in sp["chars"])
+
+
+def _changed_at(before: Counter, after: Counter, at: tuple) -> bool:
+    """Chỉ đúng khi mọi glyph đổi nằm trên dòng của ô, bắt đầu từ trong ô."""
+    rect, base = at
+    gone, new = before - after, after - before
+    if not gone and not new:
+        return False
+    if any(abs(y - base[1]) > 1 or x < rect.x0 - 1 for _, x, y in [*gone, *new]):
+        return False
+    return min(x for _, x, _y in [*gone, *new]) <= rect.x1 + 0.5
+
+
+def _commit(doc, page, old: str, full: str, dry: bool, at) -> bool:
+    if at is None:
+        return dry or _write_stream(doc, page, full)
+    before = _glyphs(page)
+    if not _write_stream(doc, page, full):
+        return False
+    ok = _changed_at(before, _glyphs(page), at)
+    if dry or not ok:
+        _write_stream(doc, page, old)
+    return ok
+
+
 def _fmt(v: float) -> str:
     out = "%.6g" % v
     return "0" if out.lstrip("-") == "0" else out
@@ -290,7 +321,7 @@ def _write_stream(doc, page, full: str):
 
 def patch_in_place(doc, page, cid: dict, frag_text: str, new_text: str,
                    ops: list | None = None, force: bool = False,
-                   dry: bool = False) -> tuple:
+                   dry: bool = False, at: tuple | None = None) -> tuple:
     """Định vị đúng chuỗi lệnh gốc đang vẽ `frag_text` (font `cid`) trong
     content stream và thay mã bằng `new_text`, giữ nguyên style/Tm/màu.
 
@@ -319,18 +350,13 @@ def patch_in_place(doc, page, cid: dict, frag_text: str, new_text: str,
         # ghi cả dòng bằng một [<..>..] TJ — 'Công ty' nằm giữa mảng) ---
         if len(o0.codes) > 1:
             cu = o0.codes
-            k = next((j for j in range(len(cu) - len(want) + 1)
-                      if cu[j:j + len(want)] == want), -1)
-            if k >= 0:
-                if o0.adjust:
-                    return False, ("mảng glyph có hiệu chỉnh kerning — chưa dám "
-                                   "sửa tại chỗ")
+            for k in range(len(cu) - len(want) + 1):
+                if cu[k:k + len(want)] != want or o0.adjust:
+                    continue      # kerning trong mảng: chưa dám sửa tại chỗ
                 inner = cu[:k] + list(codes_new) + cu[k + len(want):]
                 seg_new = "[" + "".join(f"<{c}>" for c in inner) + "] TJ"
-                if not dry and not _write_stream(doc, page,
-                                                 s[:o0.start] + seg_new + s[o0.end:]):
-                    return False, "ghi stream thất bại"
-                return True, "clone mảng một lệnh (kiểu Word/InDesign)"
+                if _commit(doc, page, s, s[:o0.start] + seg_new + s[o0.end:], dry, at):
+                    return True, "clone mảng một lệnh (kiểu Word/InDesign)"
             continue
         # --- nhiều lệnh, mỗi glyph một lệnh (AI/InDesign) ---
         run, got = [], []
@@ -351,7 +377,7 @@ def patch_in_place(doc, page, cid: dict, frag_text: str, new_text: str,
         if True:
             tms = [[float(x) for x in o.tm.split()] for o in run]
             if any(t[:4] != tms[0][:4] for t in tms):
-                return False, "ma trận glyph không đều"
+                continue
             # advance thật của TỪNG KÝ TỰ gốc = tx ký tự kế - tx nó (đơn vị cm)
             orig_chars = []            # ký tự tương ứng từng code trong want
             for ch in frag_text:
@@ -388,9 +414,6 @@ def patch_in_place(doc, page, cid: dict, frag_text: str, new_text: str,
                     ch = chars_new[i] if i < len(chars_new) else None
                     x += sum(adv[ch]) / len(adv[ch]) if ch in adv else med
             seg_new = "".join(pieces)
-            if not dry and not _write_stream(doc, page,
-                                             s[:o0.start] + seg_new + s[run[-1].end:]):
-                return False, "ghi stream thất bại"
-            return True, "clone từng glyph theo ma trận gốc (kiểu AI/PS)"
-        return False, "dạng lệnh hỗn hợp không an toàn"
-    return False, "không thấy chuỗi gốc trong content stream"
+            if _commit(doc, page, s, s[:o0.start] + seg_new + s[run[-1].end:], dry, at):
+                return True, "clone từng glyph theo ma trận gốc (kiểu AI/PS)"
+    return False, "không thấy chuỗi gốc đúng vị trí trong content stream"

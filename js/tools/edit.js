@@ -276,6 +276,7 @@ class PDFEditTool {
         return;
       }
 
+      try { this.pdfjsDoc?.destroy(); } catch { /* noop */ }
       this.pdfDoc = pdfDoc;
       this.pdfjsDoc = pdfjsDoc;
       this.pages = pages;
@@ -708,7 +709,7 @@ class PDFEditTool {
     const copied = await newDoc.copyPages(pdfDoc, keep);
     copied.forEach((copiedPage, k) => {
       const angle = rotations.get(keep[k]);
-      if (angle) copiedPage.setRotation(PDFLib.degrees(angle));
+      if (angle) copiedPage.setRotation(PDFLib.degrees((copiedPage.getRotation().angle + angle) % 360));
       newDoc.addPage(copiedPage);
     });
 
@@ -718,6 +719,8 @@ class PDFEditTool {
   }
 
   async _applyAllChanges() {
+    // pdf-lib save tài liệu 0 trang sẽ tự chèn 1 trang trắng -> mất dữ liệu
+    if (this.deletedPages.size >= this.pages.length) return false;
     const pdfBytes = await this._buildUnifiedPDF();
     await this._reloadPdfFromBytes(pdfBytes);
     showToast('✅ Đã áp dụng tất cả thay đổi', 'success');
@@ -1255,6 +1258,7 @@ class PDFEditTool {
   async _reloadPdfFromBytes(pdfBytes) {
     const { pdfDoc, pdfjsDoc } = await PDFEngine.load(pdfBytes.buffer);
     PDFEngine.releaseThumbnails(this.pages); // v6.0.7: nhả blob ảnh cũ
+    try { this.pdfjsDoc?.destroy(); } catch { /* noop */ }
     this.pdfDoc = pdfDoc;
     this.pdfjsDoc = pdfjsDoc;
     const n = pdfjsDoc.numPages;
