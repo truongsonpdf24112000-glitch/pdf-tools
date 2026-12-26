@@ -1,14 +1,15 @@
 // js/utils/config.js — Backend URL configuration
-// Auto-detect: localhost first, then cloud fallback
+// Auto-detect: chỉ localhost (cloud đã bỏ v6.2.4 — file người dùng không rời máy)
 //
 // DESKTOP: main.cjs spawn engine PyMuPDF cục bộ (127.0.0.1 + token) và tiêm
 // window.__pdfEngine = {url, token}. Tool "Sửa chữ" ƯU TIÊN engine này.
 // Nếu là desktop mà engine chết -> KHÔNG fallback cloud: lời hứa của bản
 // desktop là file không rời máy. getBackendUrl() giữ nguyên cho tool khác.
 
+// v6.2.4: ĐÃ BỎ cloud URL — file của người dùng không rời máy. Ai cần tool
+// nặng trên web thì tự chạy backend ở máy mình (backend/server.py, port 5001).
 const BACKEND_URLS = [
-  'http://localhost:5001',                          // Local dev
-  'https://pdf-tools-backend.onrender.com',          // Render cloud (Sếp tự đặt tên)
+  'http://localhost:5001',                          // Backend tự chạy trên máy user
 ];
 
 let cachedBackendUrl = null;
@@ -57,4 +58,4 @@ export async function getBackendUrl() {
   return null;
 }
 
-export default BACKEND_URLS[1]; // Cloud URL as default for production
+export default BACKEND_URLS[0]; // Local backend — cloud đã bỏ từ v6.2.4
