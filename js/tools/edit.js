@@ -1,6 +1,7 @@
 // js/tools/edit.js — Công cụ chỉnh sửa PDF cơ bản: Sắp xếp, Trộn, Tách, Xoay, Xóa
 import { PDFEngine } from '../utils/pdf-engine.js';
 import { showToast, showLoading, hideLoading, formatFileSize, showProgress, escapeHtml } from '../utils/ui-helpers.js';
+import { movePages } from '../utils/page-order.js';
 
 export const MODES = [
   { id: 'unified', label: 'Tất cả', icon: '🎛️', desc: 'Sắp xếp, xoay, xóa, tách — tất cả trong một' },
@@ -425,11 +426,13 @@ class PDFEditTool {
         <input type="text" id="range-input" placeholder="vd: 1-5, 8, 10-12">
         <button class="btn btn-secondary btn-sm" id="btn-apply-range">🗑️ Xóa dải</button>
         <button class="btn btn-secondary btn-sm" id="btn-split-range">✂️ Tách dải</button>
-        <span class="range-hint">Kéo thả để sắp xếp · Shift+click chọn dải</span>
+        <span class="range-hint">Kéo thả để sắp xếp · số trang = vị trí đang hiển thị</span>
       </div>
+      ${this._moveBarHTML()}
       <div class="thumbnail-grid" id="thumbnail-grid"
            style="grid-template-columns: repeat(${cols}, 190px);">
-        ${pages.map((p, idx) => {
+        ${this.order.map((idx, pos) => {
+          const p = pages[idx];
           const angle = rotations.get(idx) || 0;
           const isDeleted = deletedPages.has(idx);
           const isSelected = selectedPages.has(idx);
@@ -445,7 +448,7 @@ class PDFEditTool {
               </div>
               <div class="unified-card-bottom">
                 <button class="btn-rotate" data-action="ccw" data-page="${idx}" title="Xoay trái">↺</button>
-                <span class="page-number" id="pn-${idx}">${idx + 1}</span>
+                <span class="page-number" id="pn-${idx}">${pos + 1}</span>
                 ${angle ? `<span class="rotate-badge" id="rb-${idx}">${angle}°</span>` : ''}
                 <button class="btn-rotate" data-action="cw" data-page="${idx}" title="Xoay phải">↻</button>
               </div>
@@ -463,6 +466,7 @@ class PDFEditTool {
     this.setupUnifiedControls();
     this.setupUnifiedDownload();
     this.setupUnifiedRangeInput();
+    this._bindMoveBar();
   }
 
   setupUnifiedControls() {
@@ -741,7 +745,8 @@ class PDFEditTool {
     const parsed = this._parsePageRange(input.value.trim(), this.pages.length);
     if (parsed.error) { showToast(parsed.error, 'error'); return; }
 
-    for (const idx of parsed.indices) {
+    for (const pos of parsed.indices) {
+      const idx = this.order[pos]; // số người dùng gõ = vị trí đang hiển thị
       if (target === 'del') {
         this.deletedPages.add(idx);
         if (this.selectedPages.has(idx)) this.selectedPages.delete(idx);
@@ -767,13 +772,14 @@ class PDFEditTool {
           ⬇️ Tải PDF đã sắp xếp
         </button>
       </div>
+      ${this._moveBarHTML()}
       <div class="thumbnail-grid" id="thumbnail-grid"
            style="grid-template-columns: repeat(${cols}, 180px);">
-        ${order.map(idx => `
+        ${order.map((idx, pos) => `
           <div class="thumbnail-card" data-page-index="${idx}">
             <img src="${pages[idx].thumbnail}" alt="Trang ${idx + 1}" loading="lazy" decoding="async"
                  width="${pages[idx].width}" height="${pages[idx].height}">
-            <span class="page-number">${idx + 1}</span>
+            <span class="page-number">${pos + 1}</span>
           </div>
         `).join('')}
       </div>
@@ -781,6 +787,86 @@ class PDFEditTool {
 
     this.setupReorderSortable();
     this.setupReorderDownload();
+    this._bindMoveBar();
+  }
+
+  // ─── CHUYỂN NHIỀU TRANG (dùng chung unified + reorder) ─────
+
+  _moveBarHTML() {
+    return `
+      <div class="range-select-bar move-bar">
+        <span class="range-label">↕️ Chuyển trang:</span>
+        <input type="text" id="move-range" placeholder="vd: 5-8, 12">
+        <select id="move-mode" aria-label="Cách chuyển">
+          <option value="start">Đến đầu</option>
+          <option value="end">Đến cuối</option>
+          <option value="before">Trước trang…</option>
+          <option value="after">Sau trang…</option>
+          <option value="reverse">Đảo ngược thứ tự</option>
+        </select>
+        <input type="number" id="move-target" min="1" max="${this.pages.length}" placeholder="N" aria-label="Trang đích" hidden>
+        <button class="btn btn-accent btn-sm" id="btn-move">Áp dụng</button>
+      </div>`;
+  }
+
+  _bindMoveBar() {
+    const mode = document.getElementById('move-mode');
+    const target = document.getElementById('move-target');
+    mode?.addEventListener('change', () => {
+      target.hidden = mode.value !== 'before' && mode.value !== 'after';
+    });
+    document.getElementById('btn-move')?.addEventListener('click', () => this._applyMove());
+    for (const id of ['move-range', 'move-target']) {
+      document.getElementById(id)?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') this._applyMove();
+      });
+    }
+  }
+
+  _applyMove() {
+    // Đang áp dụng/nạp lại: order sắp bị reset, không nhận thao tác để khỏi mất âm thầm
+    if (this._applying || !this.pdfDoc || this.order.length !== this.pages.length) {
+      showToast('Đang xử lý file, thử lại sau giây lát', 'info');
+      return;
+    }
+    const text = document.getElementById('move-range').value.trim();
+    if (!text) { showToast('Nhập trang cần chuyển, vd: 5-8, 12', 'error'); return; }
+    const parsed = this._parsePageRange(text, this.order.length);
+    if (parsed.error) { showToast(parsed.error, 'error'); return; }
+    if (parsed.indices.length === 0) { showToast('Chưa có trang nào được chọn', 'error'); return; }
+
+    let next;
+    try {
+      next = movePages(this.order, parsed.indices, {
+        type: document.getElementById('move-mode').value,
+        page: Number(document.getElementById('move-target').value),
+      });
+    } catch (err) {
+      showToast(err.message, 'error');
+      return;
+    }
+    if (next.every((p, i) => p === this.order[i])) {
+      showToast('Thứ tự không thay đổi', 'info');
+      return;
+    }
+    this.order = next;
+    this._syncGridOrder();
+    showToast(`Đã chuyển ${parsed.indices.length} trang`, 'success');
+  }
+
+  // Xếp lại node sẵn có theo this.order — không vẽ lại thumbnail
+  _syncGridOrder() {
+    const grid = document.getElementById('thumbnail-grid');
+    if (!grid) return;
+    const byPage = new Map([...grid.children].map((c) => [Number(c.dataset.pageIndex), c]));
+    const frag = document.createDocumentFragment();
+    this.order.forEach((pageIdx, pos) => {
+      const card = byPage.get(pageIdx);
+      const num = card.querySelector('.page-number');
+      if (num) num.textContent = pos + 1;
+      frag.appendChild(card);
+    });
+    grid.appendChild(frag);
   }
 
   setupReorderSortable() {
@@ -1172,6 +1258,15 @@ class PDFEditTool {
    * @returns {Promise<boolean>} true nếu có thay đổi được áp dụng
    */
   async applyCurrentChanges() {
+    this._applying = true;
+    try {
+      return await this._dispatchApply();
+    } finally {
+      this._applying = false;
+    }
+  }
+
+  async _dispatchApply() {
     switch (this.mode) {
       case 'unified':
         return await this._applyAllChanges();

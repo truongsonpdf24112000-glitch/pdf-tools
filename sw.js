@@ -1,5 +1,5 @@
 // sw.js — Service Worker for Chỉnh Sửa PDF (PWA)
-const CACHE_NAME = 'pdf-tools-v6.2.4';
+const CACHE_NAME = 'pdf-tools-v6.2.5';
 const ASSETS = [
   '/pdf-tools/',
   '/pdf-tools/index.html',
@@ -11,6 +11,7 @@ const ASSETS = [
   '/pdf-tools/js/utils/ui-helpers.js',
   '/pdf-tools/js/utils/config.js',
   '/pdf-tools/js/utils/recent.js',
+  '/pdf-tools/js/utils/page-order.js',
   '/pdf-tools/js/tools/edit.js',
   '/pdf-tools/js/tools/convert.js',
   '/pdf-tools/js/tools/advanced.js',

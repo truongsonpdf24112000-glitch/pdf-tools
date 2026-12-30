@@ -735,6 +735,18 @@
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .range-select-bar .range-hint { font-size: 0.78rem; color: var(--text-muted); font-style: italic; }
+.move-bar select, .move-bar input[type="number"] {
+  padding: 8px 10px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-card-solid);
+  color: var(--text-primary);
+  font-size: 0.85rem;
+}
+.move-bar input[type="number"] { width: 90px; }
+.move-bar [hidden] { display: none; }
+[data-theme="light"] .move-bar select,
+[data-theme="light"] .move-bar input[type="number"] { background: var(--bg-card-solid-light); }
 
 /* ===== Rotate controls ===== */
 .thumbnail-card.rotate-card { overflow: visible; }
